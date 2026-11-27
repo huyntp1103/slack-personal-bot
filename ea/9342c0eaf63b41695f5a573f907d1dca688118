@@ -1,0 +1,36 @@
+tests/index.test.js
+  s_2a01cb6fbe8883::t_222bc1f10b5706 53-56,69,4616-4735
+  s_2a01cb6fbe8883::t_43fbc98ddb8fc9 4736
+tests/github.test.js
+  s_2a01cb6fbe8883::t_24e2d2b1b0b632 92
+  s_2a01cb6fbe8883::t_50129401eae3e2 23,33
+src/prFollowUp.js
+  s_2a01cb6fbe8883::t_def28e1169cd81 117-124
+  s_2a01cb6fbe8883::t_50129401eae3e2 1-116,125-177
+src/index.js
+  s_2a01cb6fbe8883::t_f078a69f81660f 12,21-22,51-52,242-244,866-957
+  s_2a01cb6fbe8883::t_4ed56ff14b3e75 958
+tests/prFollowUp.test.js
+  s_2a01cb6fbe8883::t_222bc1f10b5706 1-10,12-132,134,148-149,151-186
+  s_2a01cb6fbe8883::t_def28e1169cd81 11,133,135-147,150
+CLAUDE.md
+  s_2a01cb6fbe8883::t_c1f34784458e9a 25,68
+src/github.js
+  s_2a01cb6fbe8883::t_24e2d2b1b0b632 7,35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ea9342c0eaf63b41695f5a573f907d1dca688118",
+  "prompts": {},
+  "sessions": {
+    "s_2a01cb6fbe8883": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7772f74f-6bb8-4844-8750-55b17fb12113",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": "Huy Nguyen Nhat <huyntp1103@gmail.com>"
+    }
+  }
+}
