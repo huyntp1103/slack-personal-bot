@@ -9,6 +9,7 @@ const { replyToThread, fetchMessage, searchMyMessages, preview, buildThreadLink,
 const { extractJiraKey, extractAllJiraKeys, extractSlackThread, extractPrUrls } = require('./utils');
 const { fetchPrTitle, fetchPrData, fetchPrCommits, approvePr } = require('./github');
 const { runPrReview, reviewSkipReason, cancelReview } = require('./review');
+const { runPrFollowUp, followUpSkipReason } = require('./prFollowUp');
 const { runClientReport, cancelClientReport, extractSessionId, extractNotePaths, deleteClientReportNote, sessionLine } = require('./clientReport');
 const { runSquadQuestion, runSquadExport, squadSkipReason, saveSquadExport, extractExportPaths, deleteSquadExport } = require('./squad');
 const { runTechBlogScan, runReadTechBlog, previousUtcDay, startTechBlogScheduler } = require('./techBlog');
@@ -17,6 +18,8 @@ const ALLOWED_BASE_BRANCHES = ['develop', 'releasing_staging', 'main', 'master']
 const NOTIFY_BASE_BRANCHES = ['develop', 'releasing_staging'];
 const REVIEW_REACTION = 'eyes';
 const DELETE_STARTING_REVIEWS_REACTION = 'wastebasket';
+// Custom :loading: emoji on my own PR message → run the ship-pr skill to handle teammates' review comments.
+const FOLLOW_UP_REACTION = 'loading';
 
 // Review model by who posted the PR: my own PRs get the stronger model, a
 // teammate's get the cheaper one.
@@ -45,6 +48,8 @@ const MAX_TEAMMATE_REVIEWS = 2;
 // PR URLs with a Claude review currently running — a second 👀 on the same PR is
 // ignored until the first run finishes (reviews take minutes and post to GitHub).
 const reviewsInFlight = new Set();
+// PR URLs whose review comments are being followed up (ship-pr skill) — same duplicate guard.
+const followUpsInFlight = new Set();
 
 // `<channel>:<ts>` of client-report threads being investigated — same duplicate
 // guard as `reviewsInFlight`, so a second 👀 can't start a second investigation.
@@ -234,6 +239,9 @@ app.post('/slack/events', async (req, res) => {
   } else if (event.type === 'reaction_added' && event.reaction === REVIEW_REACTION) {
     // 👀 on any message → run Claude Code's review-pr skill on the linked PR(s)
     await handleReviewRequestReaction(event);
+  } else if (event.type === 'reaction_added' && event.reaction === FOLLOW_UP_REACTION) {
+    // :loading: on my own PR message → fix my teammates' review comments via ship-pr
+    await handleFollowUpReaction(event);
   } else if (event.type === 'reaction_added' && event.reaction === DELETE_STARTING_REVIEWS_REACTION) {
     // 🗑️ on a root message → sweep its thread and delete stray "Starting review" messages
     // 🗑️ on one of the bot's thread replies → delete that reply
@@ -853,6 +861,99 @@ async function handleReviewRequestReaction(event) {
       console.error(`[Review] ${prUrls[i]} failed unexpectedly:`, result.reason);
     }
   });
+}
+
+/**
+ * :loading: on a root message of mine in #backend-review-code → runs the repo's
+ * `ship-pr` skill in follow-up mode on every PR linked in it: it reads the
+ * teammates' new review comments, fixes or declines each, updates the PR and
+ * replies to every comment. When it ends, a short summary of what was resolved
+ * is posted in the message's thread. Failures go to the preview channel only.
+ */
+async function handleFollowUpReaction(event) {
+  if (event.user !== process.env.MY_SLACK_USER_ID) return;
+  if (event.item.type !== 'message') return;
+  if (!isReviewChannel(event.item.channel)) return;
+
+  const message = await fetchMessage(event.item.channel, event.item.ts);
+  if (!message) {
+    console.warn('[Slack] :loading: — could not fetch original message');
+    return;
+  }
+  if (message.ts !== event.item.ts) {
+    console.log('[Slack] :loading: on thread reply — skipping');
+    return;
+  }
+  // Only my own PRs: the run pushes to the PR's branch.
+  if (message.user !== process.env.MY_SLACK_USER_ID) {
+    console.log('[Slack] :loading: on a message that is not mine — skipping');
+    return;
+  }
+
+  const prUrls = extractPrUrls(message);
+  if (prUrls.length === 0) {
+    console.log('[Slack] :loading: — no PR URL in message');
+    return;
+  }
+
+  const results = await Promise.allSettled(
+    prUrls.map(prUrl => runFollowUpForPr(prUrl, event.item.channel, event.item.ts))
+  );
+  results.forEach((result, i) => {
+    if (result.status === 'rejected') console.error(`[FollowUp] ${prUrls[i]} failed unexpectedly:`, result.reason);
+  });
+}
+
+async function runFollowUpForPr(prUrl, channel, threadTs) {
+  const prNumber = prUrl.match(/\/pull\/(\d+)/)?.[1];
+  const threadLink = buildThreadLink(channel, threadTs);
+  const threadLine = threadLink ? `\n<${threadLink}|Go to thread>` : '';
+
+  if (followUpsInFlight.has(prUrl) || reviewsInFlight.has(prUrl)) {
+    console.log(`[FollowUp] PR #${prNumber} is busy — ignoring :loading:`);
+    return;
+  }
+
+  const skipReason = followUpSkipReason(prUrl);
+  if (skipReason) {
+    await preview(`⏭️ *PR follow-up skipped* — PR <${prUrl}|#${prNumber}>\n\`${skipReason}\`${threadLine}`);
+    return;
+  }
+
+  followUpsInFlight.add(prUrl);
+  let statusTs = null;
+  try {
+    const prData = await fetchPrData(prUrl);
+    if (prData?.merged) {
+      await preview(`⏭️ *PR follow-up skipped* — PR <${prUrl}|#${prNumber}>\n\`PR is already merged\`${threadLine}`);
+      return;
+    }
+    if (!prData?.headRef) {
+      await preview(`⚠️ *PR follow-up failed* — PR <${prUrl}|#${prNumber}>\n\`couldn't read the PR's head branch from GitHub\`${threadLine}`);
+      return;
+    }
+
+    const ticket = extractJiraKey(prData.title || '') || extractJiraKey(prData.headRef);
+    statusTs = await postToChannel(
+      channel,
+      `Following up on the review comments of PR #${prNumber}. Will post here when done.`,
+      { threadTs }
+    );
+
+    const result = await runPrFollowUp(prUrl, { headRef: prData.headRef, ticket, model: OWNER_REVIEW_MODEL });
+    if (statusTs) await deleteMessage(channel, statusTs, { ignoreDryRun: true });
+
+    if (!result.ok) {
+      console.error(`[FollowUp] PR #${prNumber} failed: ${result.error}`);
+      await preview(`⚠️ *PR follow-up failed* — PR <${prUrl}|#${prNumber}>\n\`${result.error}\`${threadLine}`);
+      return;
+    }
+
+    const body = result.summary || 'The run finished but reported no summary — check the PR for the replies.';
+    await postToChannel(channel, `🛠️ *PR #${prNumber} — review comments handled*\n${body}`, { threadTs });
+  } finally {
+    followUpsInFlight.delete(prUrl);
+  }
 }
 
 /**

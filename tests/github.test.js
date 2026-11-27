@@ -20,7 +20,7 @@ describe('fetchPrData', () => {
         title: 'feat(video-workout): UP-69726 update API',
         base: { ref: 'develop' },
         merged: false,
-        head: { sha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678' },
+        head: { sha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678', ref: 'feat/UP-69726-api' },
       }),
     });
 
@@ -30,6 +30,7 @@ describe('fetchPrData', () => {
       baseBranch: 'develop',
       merged: false,
       headSha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+      headRef: 'feat/UP-69726-api',
     });
   });
 
@@ -88,7 +89,7 @@ describe('fetchPrData', () => {
   test('falls back to null title/baseBranch when the response omits them', async () => {
     global.fetch.mockResolvedValue({ ok: true, json: async () => ({}) });
     const result = await fetchPrData(PR_URL);
-    expect(result).toEqual({ title: null, baseBranch: null, merged: false, headSha: null });
+    expect(result).toEqual({ title: null, baseBranch: null, merged: false, headSha: null, headRef: null });
   });
 });
 

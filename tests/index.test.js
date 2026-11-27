@@ -50,6 +50,10 @@ jest.mock('../src/techBlog', () => ({
   runTechBlogScan: jest.fn(),
   runReadTechBlog: jest.fn(),
 }));
+jest.mock('../src/prFollowUp', () => ({
+  runPrFollowUp: jest.fn(),
+  followUpSkipReason: jest.fn(),
+}));
 jest.mock('../src/review', () => ({
   runPrReview: jest.fn(),
   reviewSkipReason: jest.fn(),
@@ -62,6 +66,7 @@ const { transitionIssue, addComment, getIssue, getIssueSummary } = require('../s
 const { fetchMessage, searchMyMessages, preview, replyToThread, buildThreadLink, respondEphemeral, replaceOriginal, reactToMessage, deleteMessage, fetchThreadReply, deleteStartingReviewMessages } = require('../src/slack');
 const { fetchPrData, fetchPrTitle, fetchPrCommits, approvePr } = require('../src/github');
 const { runPrReview, reviewSkipReason, cancelReview } = require('../src/review');
+const { runPrFollowUp, followUpSkipReason } = require('../src/prFollowUp');
 const { runClientReport, cancelClientReport } = require('../src/clientReport');
 const { runTechBlogScan, runReadTechBlog } = require('../src/techBlog');
 const { getBotUserId, uploadFileToThread } = require('../src/slack');
@@ -4606,5 +4611,126 @@ describe('POST /slack/interactive — squad buttons', () => {
       finish({ ok: true, markdown: '# Doc' });
       await waitUntil(() => postToChannel.mock.calls.length === 2);
     });
+  });
+});
+
+// ─── :loading: follow-up (ship-pr) ────────────────────────────────────────────
+
+describe('handleFollowUpReaction (:loading: on my PR message)', () => {
+  const PR = 'https://github.com/Everfit-io/everfit-api/pull/21537';
+  const TS = '1712345678.901234';
+  const loading = (overrides = {}) => {
+    const p = eyesPayload(overrides);
+    p.event.reaction = 'loading';
+    p.event.item_user = 'U093ZDNQJF3';
+    return p;
+  };
+
+  beforeEach(() => {
+    fetchMessage.mockResolvedValue({ ts: TS, user: 'U093ZDNQJF3', text: `<${PR}>` });
+    fetchPrData.mockResolvedValue({ title: 'feat: UP-69726 thing', baseBranch: 'develop', merged: false, headRef: 'feat/UP-69726-thing' });
+    followUpSkipReason.mockReturnValue(null);
+    runPrFollowUp.mockResolvedValue({ ok: true, summary: '*Fixed:* null guard (abc1234)' });
+    postToChannel.mockResolvedValueOnce('1800.000009').mockResolvedValue('1800.000010');
+  });
+
+  test('runs ship-pr on the PR branch, deletes the status and replies in the root thread with the summary', async () => {
+    await request(app).post('/slack/events').send(loading());
+    await waitUntil(() => postToChannel.mock.calls.length === 2);
+
+    expect(runPrFollowUp).toHaveBeenCalledWith(PR, { headRef: 'feat/UP-69726-thing', ticket: 'UP-69726', model: 'claude-sonnet-5-5' });
+    expect(postToChannel.mock.calls[0]).toEqual(['C05F65TBB9P', 'Following up on the review comments of PR #21537. Will post here when done.', { threadTs: TS }]);
+    expect(deleteMessage).toHaveBeenCalledWith('C05F65TBB9P', '1800.000009', { ignoreDryRun: true });
+    expect(postToChannel.mock.calls[1]).toEqual(['C05F65TBB9P', '🛠️ *PR #21537 — review comments handled*\n*Fixed:* null guard (abc1234)', { threadTs: TS }]);
+  });
+
+  test('falls back to a plain line when the run reported no summary', async () => {
+    runPrFollowUp.mockResolvedValue({ ok: true, summary: null });
+    await request(app).post('/slack/events').send(loading());
+    await waitUntil(() => postToChannel.mock.calls.length === 2);
+    expect(postToChannel.mock.calls[1][1]).toContain('reported no summary');
+  });
+
+  test('a failed run only previews the error — nothing more in the team thread', async () => {
+    runPrFollowUp.mockResolvedValue({ ok: false, error: 'boom' });
+    await request(app).post('/slack/events').send(loading());
+    await waitUntil(() => preview.mock.calls.length === 1);
+
+    expect(preview.mock.calls[0][0]).toContain('PR follow-up failed');
+    expect(preview.mock.calls[0][0]).toContain('boom');
+    expect(postToChannel).toHaveBeenCalledTimes(1); // just the status, deleted afterwards
+    expect(deleteMessage).toHaveBeenCalled();
+  });
+
+  test('ignores a reaction from someone else', async () => {
+    await request(app).post('/slack/events').send(loading({ user: 'USOMEONE' }));
+    await new Promise(r => setTimeout(r, 50));
+    expect(fetchMessage).not.toHaveBeenCalled();
+  });
+
+  test('ignores a channel that is not a review channel', async () => {
+    const p = loading();
+    p.event.item.channel = 'COTHER';
+    await request(app).post('/slack/events').send(p);
+    await new Promise(r => setTimeout(r, 50));
+    expect(fetchMessage).not.toHaveBeenCalled();
+  });
+
+  test('skips a message a teammate wrote', async () => {
+    fetchMessage.mockResolvedValue({ ts: TS, user: 'UTEAMMATE', text: `<${PR}>` });
+    await request(app).post('/slack/events').send(loading());
+    await new Promise(r => setTimeout(r, 50));
+    expect(runPrFollowUp).not.toHaveBeenCalled();
+  });
+
+  test('skips a thread reply', async () => {
+    fetchMessage.mockResolvedValue({ ts: '1.1', user: 'U093ZDNQJF3', text: `<${PR}>` });
+    await request(app).post('/slack/events').send(loading());
+    await new Promise(r => setTimeout(r, 50));
+    expect(runPrFollowUp).not.toHaveBeenCalled();
+  });
+
+  test('skips a message without a PR link', async () => {
+    fetchMessage.mockResolvedValue({ ts: TS, user: 'U093ZDNQJF3', text: 'no link' });
+    await request(app).post('/slack/events').send(loading());
+    await new Promise(r => setTimeout(r, 50));
+    expect(runPrFollowUp).not.toHaveBeenCalled();
+  });
+
+  test('skips with a preview when the clone is missing', async () => {
+    followUpSkipReason.mockReturnValue('no local clone');
+    await request(app).post('/slack/events').send(loading());
+    await waitUntil(() => preview.mock.calls.length === 1);
+    expect(preview.mock.calls[0][0]).toContain('PR follow-up skipped');
+    expect(runPrFollowUp).not.toHaveBeenCalled();
+    expect(postToChannel).not.toHaveBeenCalled();
+  });
+
+  test('skips a merged PR', async () => {
+    fetchPrData.mockResolvedValue({ title: 't', merged: true, headRef: 'x' });
+    await request(app).post('/slack/events').send(loading());
+    await waitUntil(() => preview.mock.calls.length === 1);
+    expect(preview.mock.calls[0][0]).toContain('already merged');
+    expect(runPrFollowUp).not.toHaveBeenCalled();
+  });
+
+  test('fails with a preview when GitHub gives no head branch', async () => {
+    fetchPrData.mockResolvedValue(null);
+    await request(app).post('/slack/events').send(loading());
+    await waitUntil(() => preview.mock.calls.length === 1);
+    expect(preview.mock.calls[0][0]).toContain('PR follow-up failed');
+    expect(runPrFollowUp).not.toHaveBeenCalled();
+  });
+
+  test('a second :loading: while the first run is going starts nothing', async () => {
+    let finish;
+    runPrFollowUp.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await request(app).post('/slack/events').send(loading());
+    await waitUntil(() => runPrFollowUp.mock.calls.length === 1);
+    await request(app).post('/slack/events').send(loading());
+    await new Promise(r => setTimeout(r, 50));
+    expect(runPrFollowUp).toHaveBeenCalledTimes(1);
+    finish({ ok: true, summary: 'x' });
+    await waitUntil(() => postToChannel.mock.calls.length === 2);
   });
 });
