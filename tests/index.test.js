@@ -21,6 +21,8 @@ jest.mock('../src/slack', () => ({
   fetchThreadReply: jest.fn(),
   deleteStartingReviewMessages: jest.fn(),
   clearChannelHistory: jest.fn(),
+  markAgentMessagesRead: jest.fn(),
+  markAgentThreadsRead: jest.fn(),
   deleteThread: jest.fn(),
   getBotUserId: jest.fn(),
   uploadFileToThread: jest.fn(),
@@ -60,7 +62,7 @@ jest.mock('../src/review', () => ({
   cancelReview: jest.fn(),
 }));
 
-const { clearChannelHistory, deleteThread } = require('../src/slack');
+const { clearChannelHistory, markAgentMessagesRead, markAgentThreadsRead, deleteThread } = require('../src/slack');
 const { deleteClientReportNote } = require('../src/clientReport');
 const { transitionIssue, addComment, getIssue, getIssueSummary } = require('../src/jira');
 const { fetchMessage, searchMyMessages, preview, replyToThread, buildThreadLink, respondEphemeral, replaceOriginal, reactToMessage, deleteMessage, fetchThreadReply, deleteStartingReviewMessages } = require('../src/slack');
@@ -766,6 +768,79 @@ describe('POST /slack/commands — /tickets', () => {
         })
     ).resolves.toBeDefined();
     await new Promise(setImmediate);
+  });
+});
+
+describe('POST /slack/commands — /clear-notification', () => {
+  let fetchMock, saved;
+  const send = (command = '/clear-notification', user_id = 'U093ZDNQJF3') =>
+    request(app).post('/slack/commands').type('form')
+      .send({ command, text: '', user_id, channel_id: 'C_ANY', response_url: 'https://hooks.slack.com/x' });
+  const lastText = () => JSON.parse(fetchMock.mock.calls.at(-1)[1].body).text;
+  const textAt = i => JSON.parse(fetchMock.mock.calls[i][1].body).text;
+
+  beforeEach(() => {
+    saved = process.env.CLEAR_NOTIFICATIONS_FROM;
+    process.env.CLEAR_NOTIFICATIONS_FROM = 'W1, A2 ,';
+    fetchMock = jest.fn().mockResolvedValue({ ok: true });
+    global.fetch = fetchMock;
+    markAgentMessagesRead.mockReset().mockResolvedValue({ checked: 3, marked: 2, skipped: 1, failed: 0, rateLimited: 0 });
+    markAgentThreadsRead.mockReset().mockResolvedValue({ checked: 4, marked: 3, skipped: 1, failed: 0, error: null });
+  });
+  afterEach(() => {
+    delete global.fetch;
+    if (saved === undefined) delete process.env.CLEAR_NOTIFICATIONS_FROM; else process.env.CLEAR_NOTIFICATIONS_FROM = saved;
+  });
+
+  test('posts the thread result first, then the channels/DMs result', async () => {
+    await send();
+    await waitUntil(() => fetchMock.mock.calls.length > 1);
+    expect(markAgentThreadsRead).toHaveBeenCalledWith(['W1', 'A2']);
+    expect(markAgentMessagesRead).toHaveBeenCalledWith(['W1', 'A2']);
+    expect(markAgentThreadsRead.mock.invocationCallOrder[0]).toBeLessThan(markAgentMessagesRead.mock.invocationCallOrder[0]);
+    expect(textAt(0)).toBe('Threads: marked 3 of 4 with unread replies (1 not from the listed ids).\n⏳ Now checking channels and DMs…');
+    expect(textAt(1)).toBe('✅ Marked 2 conversations as read (3 with unread messages checked) — 1 left unread because none of their unread messages is from the listed ids.');
+  });
+
+  test('the thread result is posted before the channels/DMs scan finishes', async () => {
+    let finish;
+    markAgentMessagesRead.mockReturnValue(new Promise(r => { finish = r; }));
+    await send();
+    await waitUntil(() => fetchMock.mock.calls.length > 0);
+    expect(textAt(0)).toContain('Threads: marked 3 of 4');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    finish({ checked: 0, marked: 0, skipped: 0, failed: 0, rateLimited: 0 });
+    await waitUntil(() => fetchMock.mock.calls.length > 1);
+    expect(lastText()).toBe('✅ Marked 0 conversations as read (0 with unread messages checked).');
+  });
+
+  test('reports failures and a rate limit', async () => {
+    markAgentMessagesRead.mockResolvedValue({ checked: 1, marked: 1, skipped: 0, failed: 2, rateLimited: 20 });
+    await send();
+    await waitUntil(() => fetchMock.mock.calls.length > 1);
+    expect(lastText()).toBe('✅ Marked 1 conversation as read (1 with unread messages checked) — 2 failed — check the server log and the user token scopes — stopped early: Slack rate limit — run it again in 20s.');
+  });
+
+  test('reports when the thread API is unavailable or a thread mark fails', async () => {
+    markAgentThreadsRead.mockResolvedValueOnce({ checked: 0, marked: 0, skipped: 0, failed: 0, error: 'not_allowed_token_type' });
+    await send();
+    await waitUntil(() => fetchMock.mock.calls.length > 1);
+    expect(textAt(0)).toBe('Threads: could not read them (not_allowed_token_type).\n⏳ Now checking channels and DMs…');
+
+    fetchMock.mockClear();
+    markAgentThreadsRead.mockResolvedValueOnce({ checked: 2, marked: 1, skipped: 0, failed: 1, error: 'boom' });
+    await send();
+    await waitUntil(() => fetchMock.mock.calls.length > 1);
+    expect(textAt(0)).toContain('Threads: marked 1 of 2 with unread replies — 1 failed (boom).');
+  });
+
+  test('without CLEAR_NOTIFICATIONS_FROM it says so and scans nothing', async () => {
+    delete process.env.CLEAR_NOTIFICATIONS_FROM;
+    await send();
+    await waitUntil(() => fetchMock.mock.calls.length > 0);
+    expect(markAgentMessagesRead).not.toHaveBeenCalled();
+    expect(markAgentThreadsRead).not.toHaveBeenCalled();
+    expect(lastText()).toContain('not configured');
   });
 });
 

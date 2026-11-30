@@ -8,13 +8,19 @@ const mockSearchMessages = jest.fn();
 const mockChatDelete = jest.fn();
 const mockUserChatDelete = jest.fn();
 const mockAuthTest = jest.fn();
+const mockUserConvs = jest.fn();
+const mockApiCall = jest.fn();
+const mockConvInfo = jest.fn();
+const mockConvMark = jest.fn();
 const mockFilesUploadV2 = jest.fn();
 let mockClientCount = 0; // 1st WebClient is the bot's, 2nd the user-token one
 
 jest.mock('@slack/web-api', () => ({
   WebClient: jest.fn().mockImplementation(() => ({
     chat: { postMessage: mockPostMessage, delete: ++mockClientCount === 2 ? mockUserChatDelete : mockChatDelete },
-    conversations: { history: mockHistory, replies: mockReplies },
+    apiCall: mockApiCall,
+    users: { conversations: mockUserConvs },
+    conversations: { history: mockHistory, replies: mockReplies, info: mockConvInfo, mark: mockConvMark },
     reactions: { add: mockReactionsAdd },
     search: { messages: mockSearchMessages },
     auth: { test: mockAuthTest },
@@ -22,7 +28,7 @@ jest.mock('@slack/web-api', () => ({
   })),
 }));
 
-const { replyToThread, preview, reactToMessage, deleteMessage, deleteStartingReviewMessages, clearChannelHistory, fetchMessage, fetchThreadReply, searchMyMessages, respondEphemeral, postToChannel, fetchThreadMessages, replaceOriginal, deleteThread, getBotUserId, uploadFileToThread } = require('../src/slack');
+const { replyToThread, preview, reactToMessage, deleteMessage, deleteStartingReviewMessages, clearChannelHistory, markAgentMessagesRead, markAgentThreadsRead, fetchMessage, fetchThreadReply, searchMyMessages, respondEphemeral, postToChannel, fetchThreadMessages, replaceOriginal, deleteThread, getBotUserId, uploadFileToThread } = require('../src/slack');
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -597,6 +603,336 @@ describe('replaceOriginal', () => {
   test('returns false and swallows the error on a network failure', async () => {
     fetchMock.mockRejectedValue(new Error('network down'));
     expect(await replaceOriginal('https://hooks.slack.com/actions/x', 'done')).toBe(false);
+  });
+});
+
+describe('markAgentMessagesRead', () => {
+  const unreadInfo = () => ({ channel: { unread_count_display: 2, last_read: '100.0' } });
+  const rl = retryAfter => Object.assign(new Error('rate limited'), { code: 'slack_webapi_rate_limited_error', retryAfter });
+
+  beforeEach(() => {
+    mockUserConvs.mockReset().mockResolvedValue({ channels: [{ id: 'D1' }], response_metadata: { next_cursor: '' } });
+    mockConvInfo.mockReset().mockResolvedValue(unreadInfo());
+    mockConvMark.mockReset().mockResolvedValue({});
+    mockHistory.mockReset();
+  });
+
+  describe('with the browser session (client.counts)', () => {
+    let saved;
+    beforeEach(() => {
+      mockApiCall.mockReset();
+      saved = [process.env.SLACK_WEB_TOKEN, process.env.SLACK_WEB_COOKIE];
+      process.env.SLACK_WEB_TOKEN = 'xoxc-1';
+      process.env.SLACK_WEB_COOKIE = 'abc';
+    });
+    afterEach(() => {
+      for (const [i, k] of ['SLACK_WEB_TOKEN', 'SLACK_WEB_COOKIE'].entries()) {
+        if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i];
+      }
+    });
+
+    test('one client.counts call replaces the per-conversation info calls', async () => {
+      mockApiCall.mockResolvedValue({
+        channels: [{ id: 'C1', last_read: '100.0', has_unreads: true }, { id: 'C2', last_read: '1.0', has_unreads: false }],
+        mpims: [],
+        ims: [{ id: 'D1', last_read: '0000000000.000000', has_unreads: true }, { id: 'D2', last_read: '5.0', mention_count: 1 }],
+      });
+      mockHistory
+        .mockResolvedValueOnce({ messages: [{ user: 'W1', ts: '150.0' }] })
+        .mockResolvedValueOnce({ messages: [{ user: 'U_OTHER', ts: '9.0' }] })
+        .mockResolvedValueOnce({ messages: [{ user: 'W1', ts: '6.0' }] });
+      const res = await markAgentMessagesRead(['W1']);
+      expect(mockApiCall).toHaveBeenCalledWith('client.counts', {});
+      expect(mockUserConvs).not.toHaveBeenCalled();
+      expect(mockConvInfo).not.toHaveBeenCalled();
+      expect(mockHistory.mock.calls.map(c => c[0].channel)).toEqual(['C1', 'D1', 'D2']);
+      expect(mockHistory).toHaveBeenCalledWith({ channel: 'D1', oldest: '0000000000.000000', limit: 200 });
+      expect(mockConvMark.mock.calls.map(c => c[0])).toEqual([{ channel: 'C1', ts: '150.0' }, { channel: 'D2', ts: '6.0' }]);
+      expect(res).toEqual({ checked: 3, marked: 2, skipped: 1, failed: 0, rateLimited: 0 });
+    });
+
+    test('a client.counts failure falls back to conversations.info', async () => {
+      mockApiCall.mockRejectedValue(Object.assign(new Error('x'), { data: { error: 'invalid_auth' } }));
+      mockHistory.mockResolvedValue({ messages: [{ user: 'W1', ts: '300.0' }] });
+      const res = await markAgentMessagesRead(['W1']);
+      expect(mockUserConvs).toHaveBeenCalled();
+      expect(mockConvInfo).toHaveBeenCalled();
+      expect(res.marked).toBe(1);
+    });
+
+    test('an unexpected client.counts shape falls back too', async () => {
+      mockApiCall.mockResolvedValue({ ok: true });
+      mockHistory.mockResolvedValue({ messages: [{ user: 'W1', ts: '300.0' }] });
+      await markAgentMessagesRead(['W1']);
+      expect(mockConvInfo).toHaveBeenCalled();
+    });
+  });
+
+  test('without the browser session it uses conversations.info', async () => {
+    mockHistory.mockResolvedValue({ messages: [{ user: 'W1', ts: '300.0' }] });
+    await markAgentMessagesRead(['W1']);
+    expect(mockApiCall).not.toHaveBeenCalledWith('client.counts', expect.anything());
+    expect(mockConvInfo).toHaveBeenCalled();
+  });
+
+  test('no ids → nothing scanned', async () => {
+    expect(await markAgentMessagesRead([])).toEqual({ checked: 0, marked: 0, skipped: 0, failed: 0, rateLimited: 0 });
+    expect(mockUserConvs).not.toHaveBeenCalled();
+  });
+
+  test('marks up to the newest message when an unread message comes from an agent (user, bot or app id)', async () => {
+    mockHistory.mockResolvedValue({ messages: [{ user: 'W1', ts: '300.0' }, { bot_id: 'B9', app_id: 'A2', ts: '200.0' }] });
+    const res = await markAgentMessagesRead(['W1', 'A2']);
+    expect(mockHistory).toHaveBeenCalledWith({ channel: 'D1', oldest: '100.0', limit: 200 });
+    expect(mockConvMark).toHaveBeenCalledWith({ channel: 'D1', ts: '300.0' });
+    expect(res).toEqual({ checked: 1, marked: 1, skipped: 0, failed: 0, rateLimited: 0 });
+  });
+
+  test('other people\'s unread messages are marked read along with the agent\'s', async () => {
+    mockHistory.mockResolvedValue({ messages: [{ user: 'U_OTHER', ts: '400.0' }, { user: 'W1', ts: '300.0' }], has_more: true });
+    const res = await markAgentMessagesRead(['W1']);
+    expect(mockConvMark).toHaveBeenCalledWith({ channel: 'D1', ts: '400.0' });
+    expect(res.marked).toBe(1);
+  });
+
+  test('a conversation with no unread message from the ids is skipped', async () => {
+    mockHistory.mockResolvedValue({ messages: [{ user: 'U_OTHER', ts: '4' }] });
+    const res = await markAgentMessagesRead(['W1']);
+    expect(mockConvMark).not.toHaveBeenCalled();
+    expect(res.skipped).toBe(1);
+  });
+
+  test('conversations without unread messages are ignored; a missing last_read starts from 0', async () => {
+    mockUserConvs.mockResolvedValue({ channels: [{ id: 'C1' }, { id: 'C2' }] });
+    mockConvInfo
+      .mockResolvedValueOnce({ channel: { unread_count_display: 0 } })
+      .mockResolvedValueOnce({ channel: { unread_count_display: 1 } });
+    mockHistory.mockResolvedValue({ messages: [{ user: 'W1', ts: '7' }] });
+    const res = await markAgentMessagesRead(['W1']);
+    expect(mockHistory).toHaveBeenCalledWith({ channel: 'C2', oldest: '0', limit: 200 });
+    expect(res.checked).toBe(1);
+    expect(res.marked).toBe(1);
+  });
+
+  test('a channel without unread_count_display is judged by the messages after last_read', async () => {
+    mockUserConvs.mockResolvedValue({ channels: [{ id: 'C1' }, { id: 'C2' }, { id: 'C3' }, { id: 'C4' }] });
+    mockConvInfo
+      .mockResolvedValueOnce({ channel: { last_read: '100.0' } })
+      .mockResolvedValueOnce({ channel: { last_read: '100.0' } })
+      .mockResolvedValueOnce({ channel: { last_read: '0000000000.000000' } })
+      .mockResolvedValueOnce({ channel: {} });
+    mockHistory
+      .mockResolvedValueOnce({ messages: [{ app_id: 'A2', ts: '150.0' }] })
+      .mockResolvedValueOnce({ messages: [] });
+    const res = await markAgentMessagesRead(['A2']);
+    expect(mockHistory).toHaveBeenCalledTimes(2);
+    expect(mockConvMark).toHaveBeenCalledTimes(1);
+    expect(mockConvMark).toHaveBeenCalledWith({ channel: 'C1', ts: '150.0' });
+    expect(res).toEqual({ checked: 1, marked: 1, skipped: 0, failed: 0, rateLimited: 0 });
+  });
+
+  test('channel_not_found (a closed DM) is not counted as a failure', async () => {
+    mockConvInfo.mockRejectedValue(Object.assign(new Error('x'), { data: { error: 'channel_not_found' } }));
+    expect((await markAgentMessagesRead(['W1'])).failed).toBe(0);
+  });
+
+  test('paginates the conversation list', async () => {
+    mockUserConvs
+      .mockResolvedValueOnce({ channels: [{ id: 'C1' }], response_metadata: { next_cursor: 'n' } })
+      .mockResolvedValueOnce({ channels: [{ id: 'C2' }] });
+    mockConvInfo.mockResolvedValue({ channel: { unread_count_display: 0 } });
+    await markAgentMessagesRead(['W1']);
+    expect(mockConvInfo).toHaveBeenCalledTimes(2);
+  });
+
+  test('a failing conversation counts as failed and the scan continues', async () => {
+    mockUserConvs.mockResolvedValue({ channels: [{ id: 'C1' }, { id: 'C2' }] });
+    mockConvInfo.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(unreadInfo());
+    mockHistory.mockResolvedValue({ messages: [{ user: 'W1', ts: '7' }] });
+    const res = await markAgentMessagesRead(['W1']);
+    expect(res).toEqual({ checked: 1, marked: 1, skipped: 0, failed: 1, rateLimited: 0 });
+  });
+
+  test('a failing conversation list counts as one failure', async () => {
+    mockUserConvs.mockRejectedValue(new Error('missing_scope'));
+    expect((await markAgentMessagesRead(['W1'])).failed).toBe(1);
+  });
+
+  test('a rate-limited conversation list reports the retry-after', async () => {
+    mockUserConvs.mockRejectedValue(rl(120));
+    expect((await markAgentMessagesRead(['W1'])).rateLimited).toBe(120);
+  });
+
+  test('waits out a short rate limit and carries on', async () => {
+    jest.useFakeTimers();
+    try {
+      mockConvInfo.mockRejectedValueOnce(rl(10)).mockResolvedValueOnce(unreadInfo());
+      mockHistory.mockResolvedValue({ messages: [{ user: 'W1', ts: '300.0' }] });
+      const pending = markAgentMessagesRead(['W1']);
+      await jest.advanceTimersByTimeAsync(10000);
+      expect(await pending).toEqual({ checked: 1, marked: 1, skipped: 0, failed: 0, rateLimited: 0 });
+      expect(mockConvInfo).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('gives up after three waits and reports the retry-after', async () => {
+    jest.useFakeTimers();
+    try {
+      mockConvInfo.mockRejectedValue(rl(10));
+      const pending = markAgentMessagesRead(['W1']);
+      await jest.advanceTimersByTimeAsync(30000);
+      expect((await pending).rateLimited).toBe(10);
+      expect(mockConvInfo).toHaveBeenCalledTimes(4);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('a retry-after longer than 30s is not waited out', async () => {
+    mockConvInfo.mockRejectedValue(rl(60));
+    expect((await markAgentMessagesRead(['W1'])).rateLimited).toBe(60);
+    expect(mockConvInfo).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('markAgentThreadsRead', () => {
+  const thread = (ts, replies, root = {}) => ({ root_msg: { channel: 'C1', ts, ...root }, unread_replies: replies });
+
+  let saved;
+  beforeEach(() => {
+    mockApiCall.mockReset();
+    saved = [process.env.SLACK_WEB_TOKEN, process.env.SLACK_WEB_COOKIE];
+    process.env.SLACK_WEB_TOKEN = 'xoxc-1';
+    process.env.SLACK_WEB_COOKIE = 'abc';
+  });
+  afterEach(() => {
+    for (const [i, k] of ['SLACK_WEB_TOKEN', 'SLACK_WEB_COOKIE'].entries()) {
+      if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i];
+    }
+  });
+
+  test('without the browser-session token and cookie nothing is called and the error says so', async () => {
+    delete process.env.SLACK_WEB_COOKIE;
+    expect(await markAgentThreadsRead(['W1'])).toEqual({ checked: 0, marked: 0, skipped: 0, failed: 0, error: 'SLACK_WEB_TOKEN / SLACK_WEB_COOKIE not set' });
+    expect(mockApiCall).not.toHaveBeenCalled();
+  });
+
+  test('the client is built with the xoxc token and the d cookie', async () => {
+    mockApiCall.mockResolvedValue({});
+    let fresh;
+    jest.isolateModules(() => { fresh = require('../src/slack'); }); // the session client is cached per module
+    const { WebClient } = require('@slack/web-api');
+    WebClient.mockClear();
+    await fresh.markAgentThreadsRead(['W1']);
+    expect(WebClient).toHaveBeenCalledWith('xoxc-1', { headers: { Cookie: 'd=abc' } });
+  });
+
+  test('no ids → nothing called', async () => {
+    expect((await markAgentThreadsRead([])).checked).toBe(0);
+    expect(mockApiCall).not.toHaveBeenCalled();
+  });
+
+  test('marks a thread read up to its newest unread reply when one is from an id', async () => {
+    mockApiCall.mockImplementation(async method => (method === 'subscriptions.thread.getView'
+      ? { threads: [thread('1.0', [{ user: 'W1', ts: '5.0' }, { user: 'U_OTHER', ts: '6.0' }])] }
+      : { ok: true }));
+    const res = await markAgentThreadsRead(['W1']);
+    expect(mockApiCall).toHaveBeenCalledWith('subscriptions.thread.getView', { limit: 50 });
+    expect(mockApiCall).toHaveBeenCalledWith('subscriptions.thread.mark', { channel: 'C1', thread_ts: '1.0', ts: '6.0' });
+    expect(res).toEqual({ checked: 1, marked: 1, skipped: 0, failed: 0, error: null });
+  });
+
+  test('skips threads without matching replies, with no unread replies or without a channel', async () => {
+    mockApiCall.mockResolvedValue({ threads: [
+      thread('1.0', [{ user: 'U_OTHER', ts: '5.0' }]),
+      thread('2.0', []),
+      { root_msg: { ts: '3.0' }, unread_replies: [{ user: 'W1', ts: '4.0' }] },
+    ] });
+    const res = await markAgentThreadsRead(['W1']);
+    expect(res).toEqual({ checked: 1, marked: 0, skipped: 1, failed: 0, error: null });
+    expect(mockApiCall).toHaveBeenCalledTimes(1);
+  });
+
+  test('uses thread_ts from the root and bot/app ids from the replies', async () => {
+    mockApiCall.mockImplementation(async method => (method === 'subscriptions.thread.getView'
+      ? { threads: [thread('9.0', [{ bot_profile: { app_id: 'A2' }, ts: '10.0' }], { thread_ts: '8.0' })] }
+      : {}));
+    await markAgentThreadsRead(['A2']);
+    expect(mockApiCall).toHaveBeenCalledWith('subscriptions.thread.mark', { channel: 'C1', thread_ts: '8.0', ts: '10.0' });
+  });
+
+  test('a getView failure is reported as an error', async () => {
+    mockApiCall.mockRejectedValue(Object.assign(new Error('x'), { data: { error: 'not_allowed_token_type' } }));
+    expect(await markAgentThreadsRead(['W1'])).toEqual({ checked: 0, marked: 0, skipped: 0, failed: 0, error: 'not_allowed_token_type' });
+  });
+
+  test('a failing mark counts as failed and the scan continues', async () => {
+    mockApiCall.mockImplementation(async (method, args) => {
+      if (method === 'subscriptions.thread.getView') {
+        return { threads: [thread('1.0', [{ user: 'W1', ts: '5.0' }]), thread('2.0', [{ user: 'W1', ts: '6.0' }])] };
+      }
+      if (args.thread_ts === '1.0') throw new Error('boom');
+      return {};
+    });
+    const res = await markAgentThreadsRead(['W1']);
+    expect(res).toEqual({ checked: 2, marked: 1, skipped: 0, failed: 1, error: 'boom' });
+  });
+
+  test('pages with response_metadata.next_cursor until has_more is false', async () => {
+    const getView = jest.fn()
+      .mockResolvedValueOnce({ threads: [thread('1.0', [{ user: 'W1', ts: '5.0' }])], has_more: true, response_metadata: { next_cursor: 'c2' } })
+      .mockResolvedValueOnce({ threads: [thread('2.0', [{ user: 'W1', ts: '6.0' }])], has_more: false, response_metadata: { next_cursor: '' } });
+    mockApiCall.mockImplementation(async (method, args) => (method === 'subscriptions.thread.getView' ? getView(args) : {}));
+    const res = await markAgentThreadsRead(['W1']);
+    expect(getView).toHaveBeenNthCalledWith(1, { limit: 50 });
+    expect(getView).toHaveBeenNthCalledWith(2, { limit: 50, cursor: 'c2' });
+    expect(res.marked).toBe(2);
+  });
+
+  test('without a cursor it re-asks for the top page until nothing new comes', async () => {
+    const getView = jest.fn()
+      .mockResolvedValueOnce({ threads: [thread('1.0', [{ user: 'W1', ts: '5.0' }]), thread('2.0', [{ user: 'U_X', ts: '6.0' }])], has_more: true })
+      .mockResolvedValueOnce({ threads: [thread('2.0', [{ user: 'U_X', ts: '6.0' }]), thread('3.0', [{ user: 'W1', ts: '7.0' }])], has_more: true })
+      .mockResolvedValueOnce({ threads: [thread('2.0', [{ user: 'U_X', ts: '6.0' }])], has_more: true });
+    mockApiCall.mockImplementation(async (method, args) => (method === 'subscriptions.thread.getView' ? getView(args) : {}));
+    const res = await markAgentThreadsRead(['W1']);
+    expect(getView).toHaveBeenCalledTimes(3);
+    expect(getView).toHaveBeenNthCalledWith(2, { limit: 50 });
+    expect(res).toEqual({ checked: 3, marked: 2, skipped: 1, failed: 0, error: null });
+  });
+
+  test('a cursor that does not move stops the scan', async () => {
+    const getView = jest.fn()
+      .mockResolvedValueOnce({ threads: [thread('1.0', [{ user: 'W1', ts: '5.0' }])], has_more: true, response_metadata: { next_cursor: 'c' } })
+      .mockResolvedValueOnce({ threads: [thread('2.0', [{ user: 'W1', ts: '6.0' }])], has_more: true, response_metadata: { next_cursor: 'c' } });
+    mockApiCall.mockImplementation(async (method, args) => (method === 'subscriptions.thread.getView' ? getView(args) : {}));
+    await markAgentThreadsRead(['W1']);
+    expect(getView).toHaveBeenCalledTimes(2);
+  });
+
+  test('stops when a page brings no new thread', async () => {
+    let n = 0;
+    const page = () => ({ threads: [thread('1.0', [{ user: 'W1', ts: '5.0' }])], has_more: true, response_metadata: { next_cursor: `c${++n}` } });
+    const getView = jest.fn().mockImplementation(async () => page());
+    mockApiCall.mockImplementation(async (method, args) => (method === 'subscriptions.thread.getView' ? getView(args) : {}));
+    const res = await markAgentThreadsRead(['W1']);
+    expect(getView).toHaveBeenCalledTimes(2); // 2nd page repeats the 1st → stop
+    expect(res.marked).toBe(1);
+  });
+
+  test('a failure on a later page keeps what was already marked', async () => {
+    const getView = jest.fn()
+      .mockResolvedValueOnce({ threads: [thread('1.0', [{ user: 'W1', ts: '5.0' }])], has_more: true, response_metadata: { next_cursor: 'c2' } })
+      .mockRejectedValueOnce(new Error('boom'));
+    mockApiCall.mockImplementation(async (method, args) => (method === 'subscriptions.thread.getView' ? getView(args) : {}));
+    expect(await markAgentThreadsRead(['W1'])).toEqual({ checked: 1, marked: 1, skipped: 0, failed: 0, error: 'boom' });
+  });
+
+  test('a response without threads is fine', async () => {
+    mockApiCall.mockResolvedValue({});
+    expect(await markAgentThreadsRead(['W1'])).toEqual({ checked: 0, marked: 0, skipped: 0, failed: 0, error: null });
   });
 });
 

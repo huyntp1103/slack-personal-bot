@@ -5,7 +5,7 @@ require('dotenv').config();
 const crypto = require('crypto');
 const express = require('express');
 const { transitionIssue, addComment, getIssue, getIssueSummary } = require('./jira');
-const { replyToThread, fetchMessage, searchMyMessages, preview, buildThreadLink, respondEphemeral, postToChannel, fetchThreadMessages, replaceOriginal, reactToMessage, deleteMessage, fetchThreadReply, deleteStartingReviewMessages, clearChannelHistory, deleteThread, getBotUserId, uploadFileToThread } = require('./slack');
+const { replyToThread, fetchMessage, searchMyMessages, preview, buildThreadLink, respondEphemeral, postToChannel, fetchThreadMessages, replaceOriginal, reactToMessage, deleteMessage, fetchThreadReply, deleteStartingReviewMessages, clearChannelHistory, markAgentMessagesRead, markAgentThreadsRead, deleteThread, getBotUserId, uploadFileToThread } = require('./slack');
 const { extractJiraKey, extractAllJiraKeys, extractSlackThread, extractPrUrls } = require('./utils');
 const { fetchPrTitle, fetchPrData, fetchPrCommits, approvePr } = require('./github');
 const { runPrReview, reviewSkipReason, cancelReview } = require('./review');
@@ -354,6 +354,13 @@ app.post('/slack/commands', async (req, res) => {
     return;
   }
 
+  if (command === '/clear-notification') {
+    runClearNotificationsCommand(response_url).catch(err => {
+      console.log('[Slack cmd] /clear-notification failed:', err.message);
+    });
+    return;
+  }
+
   if (command === '/scan-tech-blog') {
     runScanTechBlogCommand(text, response_url).catch(err => {
       console.log('[Slack cmd] /scan-tech-blog failed:', err.message);
@@ -591,6 +598,35 @@ async function runClearMessageCommand(text, channelId, responseUrl) {
   const scope = all ? 'all history' : arg;
   const result = `🧹 Cleared ${deleted} message${deleted === 1 ? '' : 's'} from this channel (${scope})${failed ? ` — ${failed} could not be deleted` : ''}.`;
   if (!(await postToChannel(channelId, result))) await ephemeral(result);
+}
+
+/**
+ * `/clear-notification` — marks as read every conversation with at least one unread message from
+ * the user/bot/agent IDs in `CLEAR_NOTIFICATIONS_FROM` (comma-separated). Mark as read only; a
+ * everything else unread in that conversation is marked read with it (see `markAgentMessagesRead`).
+ */
+async function runClearNotificationsCommand(responseUrl) {
+  const ephemeral = message => postToResponseUrl(responseUrl, { response_type: 'ephemeral', text: message });
+  const ids = (process.env.CLEAR_NOTIFICATIONS_FROM || '').split(',').map(id => id.trim()).filter(Boolean);
+  if (ids.length === 0) {
+    await ephemeral('❌ `/clear-notification` is not configured — set `CLEAR_NOTIFICATIONS_FROM` to Slack user/bot/agent IDs (comma-separated).');
+    return;
+  }
+
+  // Threads first: they're quick and they are what the Activity badge mostly counts, so that result
+  // is posted right away; the channels/DMs part follows in a second ephemeral.
+  const threads = await markAgentThreadsRead(ids);
+  const threadLine = threads.error && !threads.checked
+    ? `Threads: could not read them (${threads.error})`
+    : `Threads: marked ${threads.marked} of ${threads.checked} with unread replies${threads.skipped ? ` (${threads.skipped} not from the listed ids)` : ''}${threads.failed ? ` — ${threads.failed} failed (${threads.error})` : ''}`;
+  await ephemeral(`${threadLine}.\n⏳ Now checking channels and DMs…`);
+
+  const { checked, marked, skipped, failed, rateLimited } = await markAgentMessagesRead(ids);
+  const parts = [`✅ Marked ${marked} conversation${marked === 1 ? '' : 's'} as read (${checked} with unread messages checked)`];
+  if (skipped) parts.push(`${skipped} left unread because none of their unread messages is from the listed ids`);
+  if (failed) parts.push(`${failed} failed — check the server log and the user token scopes`);
+  if (rateLimited) parts.push(`stopped early: Slack rate limit — run it again in ${rateLimited}s`);
+  await ephemeral(`${parts.join(' — ')}.`);
 }
 
 async function postToResponseUrl(url, payload) {

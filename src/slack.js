@@ -8,6 +8,23 @@ const slack = new WebClient(process.env.SLACK_BOT_TOKEN);
 const userClient = new WebClient(process.env.SLACK_USER_TOKEN);
 
 /**
+ * Browser-session client for the web-client-only methods (`subscriptions.thread.*`), which reject an
+ * `xoxp-` token (`not_allowed_token_type`). Needs `SLACK_WEB_TOKEN` (the `xoxc-…` token) and
+ * `SLACK_WEB_COOKIE` (the `d` cookie value) from a logged-in browser session. Built lazily, null when unset.
+ */
+let webClient;
+function getWebClient() {
+  const token = process.env.SLACK_WEB_TOKEN;
+  const cookie = process.env.SLACK_WEB_COOKIE;
+  if (!token || !cookie) return null;
+  if (!webClient) {
+    const value = cookie.startsWith('d=') ? cookie : `d=${cookie}`;
+    webClient = new WebClient(token, { headers: { Cookie: value } });
+  }
+  return webClient;
+}
+
+/**
  * Builds a clickable Slack archive URL for a given channel + thread ts.
  * Returns null if SLACK_WORKSPACE env var is not set.
  *
@@ -228,6 +245,244 @@ async function reactToMessage(channel, ts, emoji) {
     if (err.data?.error === 'already_reacted') return { ok: true };
     console.log(`[Slack] reactToMessage(${channel}, ${ts}, ${emoji}) failed:`, err.message);
     return { ok: false, error: err.data?.error || err.message };
+  }
+}
+
+const RATE_LIMIT_RETRIES = 3; // waits of the server's retry-after, per call, before the scan gives up
+const MAX_RATE_LIMIT_WAIT_SECONDS = 30; // a longer retry-after is not waited out inside a slash command
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Calls `fn`, waiting out a short Slack rate limit (a few times) before letting the error through. */
+async function withRateLimitRetry(fn) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const wait = err.retryAfter || 1;
+      if (err.code !== 'slack_webapi_rate_limited_error' || attempt >= RATE_LIMIT_RETRIES || wait > MAX_RATE_LIMIT_WAIT_SECONDS) throw err;
+      console.log(`[Slack] rate limited — waiting ${wait}s (retry ${attempt + 1}/${RATE_LIMIT_RETRIES})`);
+      await sleep(wait * 1000);
+    }
+  }
+}
+
+/** Does message `m` come from one of the ids (a user `U…`/`W…`, bot `B…` or app `A…` id)? */
+function isFromAgent(m, agentIds) {
+  return [m.user, m.bot_id, m.app_id, m.bot_profile?.app_id].some(id => id && agentIds.includes(id));
+}
+
+/**
+ * `/clear-notification` — marks a conversation read (user token), up to its newest message, when
+ * **at least one** unread message in it was written by one of `agentIds` (users, bots, apps/agents).
+ * Slack can only move a whole conversation's read cursor, so anyone else's unread messages in that
+ * conversation are marked read too. Conversations with none of the ids' messages are left alone.
+ * Mark-as-read only: Slack has no API to clear Activity entries. Thread replies aren't looked at.
+ * Needs user scopes `channels|groups|im|mpim:read`, `:history` and `:write`.
+ *
+ * @param {string[]} agentIds
+ * @returns {Promise<{checked: number, marked: number, skipped: number, failed: number, rateLimited: number}>}
+ *   `rateLimited` is the retry-after (seconds) when the scan stopped on a rate limit, else 0.
+ */
+async function markAgentMessagesRead(agentIds) {
+  const result = { checked: 0, marked: 0, skipped: 0, failed: 0, rateLimited: 0 };
+  const unmatched = new Map(); // sender description → unread messages, from skipped conversations
+  if (!agentIds || agentIds.length === 0) return result;
+
+  const candidates = (await unreadConversationsFromCounts()) ?? (await unreadConversationsFromInfo(result));
+  if (!candidates) return result;
+  console.log(`[clear-notification] ${candidates.length} conversation(s) to look at; agent ids: ${agentIds.join(', ')}`);
+
+  for (const { id, lastRead, known } of candidates) {
+    if (result.rateLimited) break;
+    try {
+      // A never-read `0000…` cursor on a channel whose unread state is only a guess would sweep the
+      // channel's whole history — skip it. DMs with a reported unread count are fine.
+      if (!known && (!lastRead || /^0+(\.0+)?$/.test(lastRead))) continue;
+
+      const res = await withRateLimitRetry(() => userClient.conversations.history({ channel: id, oldest: lastRead || '0', limit: 200 }));
+      const unread = res.messages || [];
+      if (!known && unread.length === 0) continue;
+      result.checked++;
+      const senders = unread.map(m => [m.user, m.bot_id, m.app_id, m.bot_profile?.app_id].filter(Boolean).join('/') || '?');
+      console.log(`[clear-notification] ${id}: last_read=${lastRead}, fetched ${unread.length} message(s) from [${senders.join(', ')}], has_more=${!!res.has_more}`);
+      if (unread.length === 0 || !unread.some(m => isFromAgent(m, agentIds))) {
+        console.log(`[clear-notification] ${id}: skipped (${unread.length === 0 ? 'no messages after last_read — unread is probably thread replies' : 'none of the unread messages is from the listed ids'})`);
+        for (const m of unread) {
+          const who = `${[m.user, m.bot_id, m.app_id, m.bot_profile?.app_id].filter(Boolean).join('/') || '?'} ${m.bot_profile?.name || m.username || ''}`.trim();
+          unmatched.set(who, (unmatched.get(who) || 0) + 1);
+        }
+        result.skipped++;
+        continue;
+      }
+      const newest = unread.reduce((a, m) => (Number(m.ts) > Number(a) ? m.ts : a), unread[0].ts);
+      await withRateLimitRetry(() => userClient.conversations.mark({ channel: id, ts: newest }));
+      result.marked++;
+      console.log(`[clear-notification] ${id}: marked read up to ${newest}`);
+    } catch (err) {
+      if (err.code === 'slack_webapi_rate_limited_error') {
+        result.rateLimited = err.retryAfter || 1;
+        break;
+      }
+      console.log(`[Slack] markAgentMessagesRead(${id}) failed:`, err.message);
+      if (err.data?.error !== 'channel_not_found') result.failed++; // e.g. a closed/deactivated DM
+    }
+  }
+  const top = [...unmatched].sort((a, b) => b[1] - a[1]).slice(0, 20);
+  if (top.length) console.log(`[clear-notification] senders of unread messages in skipped conversations (none match ${agentIds.join(', ')}):\n${top.map(([who, n]) => `  ${n}× ${who}`).join('\n')}`);
+  return result;
+}
+
+/**
+ * Fast path: one `client.counts` call (the web-client method the Slack app draws its sidebar from;
+ * undocumented, needs the browser-session client) gives every channel/DM/group DM with its
+ * `has_unreads` and `last_read`. Returns the unread ones as `{ id, lastRead, known }` (`known` —
+ * Slack says it's unread), or null when the session client is unset or the call/shape fails, so the
+ * caller falls back to `unreadConversationsFromInfo`.
+ */
+async function unreadConversationsFromCounts() {
+  const client = getWebClient();
+  if (!client) return null;
+  try {
+    const res = await withRateLimitRetry(() => client.apiCall('client.counts', {}));
+    const groups = ['channels', 'mpims', 'ims'].filter(k => Array.isArray(res[k]));
+    if (groups.length === 0) {
+      console.log(`[clear-notification] client.counts: unexpected response (keys: ${Object.keys(res).join(', ')}) — falling back to conversations.info`);
+      return null;
+    }
+    const all = groups.flatMap(k => res[k]);
+    const unread = all.filter(c => c && c.id && (c.has_unreads || c.mention_count > 0));
+    console.log(`[clear-notification] client.counts: ${all.length} conversation(s), ${unread.length} unread (keys: ${Object.keys(res).join(', ')}; first item keys: ${all[0] ? Object.keys(all[0]).join(', ') : '-'})`);
+    return unread.map(c => ({ id: c.id, lastRead: c.last_read, known: true }));
+  } catch (err) {
+    console.log('[clear-notification] client.counts failed — falling back to conversations.info:', err.data?.error || err.message);
+    return null;
+  }
+}
+
+/**
+ * Slow path (no browser session, or `client.counts` failed): list my conversations and ask
+ * `conversations.info` for each (~50/min). DMs report `unread_count_display`; for channels a user
+ * token leaves it undefined, so those become `known: false` candidates judged by their history.
+ * Returns null when even the listing failed (recorded in `result`).
+ */
+async function unreadConversationsFromInfo(result) {
+  const channels = [];
+  let cursor;
+  try {
+    do {
+      const res = await withRateLimitRetry(() => userClient.users.conversations({
+        types: 'public_channel,private_channel,mpim,im',
+        exclude_archived: true,
+        limit: 200,
+        cursor,
+      }));
+      channels.push(...(res.channels || []));
+      cursor = res.response_metadata?.next_cursor || undefined;
+    } while (cursor);
+  } catch (err) {
+    console.log('[Slack] markAgentMessagesRead: listing conversations failed:', err.message);
+    if (err.code === 'slack_webapi_rate_limited_error') result.rateLimited = err.retryAfter || 1;
+    else result.failed++;
+    return null;
+  }
+
+  const candidates = [];
+  for (const { id } of channels) {
+    try {
+      const { channel } = await withRateLimitRetry(() => userClient.conversations.info({ channel: id }));
+      const count = channel?.unread_count_display;
+      if (!channel || count === 0) continue;
+      candidates.push({ id, lastRead: channel.last_read, known: count > 0 });
+    } catch (err) {
+      if (err.code === 'slack_webapi_rate_limited_error') {
+        result.rateLimited = err.retryAfter || 1;
+        break;
+      }
+      console.log(`[Slack] markAgentMessagesRead(${id}) failed:`, err.message);
+      if (err.data?.error !== 'channel_not_found') result.failed++;
+    }
+  }
+  return candidates;
+}
+
+const MAX_THREAD_PAGES = 50; // getView returns ~10 threads a page → up to ~500 followed threads per run
+
+/**
+ * Thread half of `/clear-notification`: Activity also counts unread thread replies, which a
+ * conversation's read cursor doesn't cover. Uses Slack's web-client methods (undocumented; they
+ * reject `xoxp-` tokens) through `getWebClient()`: `subscriptions.thread.getView` lists the threads
+ * I follow with their unread replies, ~10 per page whatever `limit` says, newest first;
+ * `subscriptions.thread.mark` moves one thread's read cursor. Pages with
+ * `response_metadata.next_cursor`, else re-asks for the top page (`max_ts` is not a cursor — it tracks "now", so re-asking with
+ * it only returns the same top threads). A thread is marked read when at least one unread reply is
+ * from `agentIds`. Stops when there is no cursor / `has_more` is false, a page brings no thread not
+ * seen yet, or MAX_THREAD_PAGES.
+ *
+ * @returns {Promise<{checked: number, marked: number, skipped: number, failed: number, error: string|null}>}
+ */
+async function markAgentThreadsRead(agentIds) {
+  const result = { checked: 0, marked: 0, skipped: 0, failed: 0, error: null };
+  if (!agentIds || agentIds.length === 0) return result;
+
+  const client = getWebClient();
+  if (!client) {
+    result.error = 'SLACK_WEB_TOKEN / SLACK_WEB_COOKIE not set';
+    return result;
+  }
+
+  const seen = new Set();
+  let cursor;
+  for (let page = 1; page <= MAX_THREAD_PAGES; page++) {
+    let view;
+    try {
+      view = await withRateLimitRetry(() => client.apiCall('subscriptions.thread.getView', cursor ? { limit: 50, cursor } : { limit: 50 }));
+    } catch (err) {
+      console.log(`[clear-notification] threads: getView (page ${page}) failed:`, err.data?.error || err.message);
+      result.error = err.data?.error || err.message;
+      return result;
+    }
+    const threads = view.threads || [];
+    let fresh = 0;
+    for (const t of threads) {
+      const root = t.root_msg || {};
+      const channel = root.channel || t.channel_id || t.channel;
+      const threadTs = root.thread_ts || root.ts;
+      const key = `${channel}/${threadTs}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      fresh++;
+      await handleThread(client, t, channel, threadTs, agentIds, result);
+    }
+    const next = view.response_metadata?.next_cursor || '';
+    console.log(`[clear-notification] threads: page ${page} — ${threads.length} thread(s), ${fresh} new, has_more=${!!view.has_more}, next_cursor=${next ? `${next.slice(0, 24)}…` : '-'}, response_metadata=${JSON.stringify(view.response_metadata || {}).slice(0, 200)}`);
+    // No cursor → ask for the top page again: marked threads drop out of it, so it still moves on
+    // until only threads that aren't from the listed ids are left (then a page brings nothing new).
+    if (!view.has_more || fresh === 0 || (next && next === cursor)) break;
+    cursor = next || undefined;
+  }
+  return result;
+}
+
+/** One followed thread of `markAgentThreadsRead`: mark it read when an unread reply is from `agentIds`. */
+async function handleThread(client, t, channel, threadTs, agentIds, result) {
+  const unread = t.unread_replies || [];
+  if (!channel || !threadTs || unread.length === 0) return;
+  result.checked++;
+  const senders = unread.map(m => [m.user, m.bot_id, m.app_id, m.bot_profile?.app_id].filter(Boolean).join('/') || '?');
+  console.log(`[clear-notification] thread ${channel}/${threadTs}: ${unread.length} unread reply(ies) from [${senders.join(', ')}]`);
+  if (!unread.some(m => isFromAgent(m, agentIds))) {
+    result.skipped++;
+    return;
+  }
+  const newest = unread.reduce((a, m) => (Number(m.ts) > Number(a) ? m.ts : a), unread[0].ts);
+  try {
+    await withRateLimitRetry(() => client.apiCall('subscriptions.thread.mark', { channel, thread_ts: threadTs, ts: newest }));
+    result.marked++;
+    console.log(`[clear-notification] thread ${channel}/${threadTs}: marked read up to ${newest}`);
+  } catch (err) {
+    console.log(`[clear-notification] thread ${channel}/${threadTs}: mark failed:`, err.data?.error || err.message);
+    result.failed++;
+    result.error = err.data?.error || err.message;
   }
 }
 
@@ -514,6 +769,8 @@ module.exports = {
   reactToMessage,
   deleteMessage,
   clearChannelHistory,
+  markAgentMessagesRead,
+  markAgentThreadsRead,
   deleteStartingReviewMessages,
   deleteThread,
   searchMyMessages,
