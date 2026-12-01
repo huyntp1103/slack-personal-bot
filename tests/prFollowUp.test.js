@@ -31,18 +31,46 @@ function fakeChild() {
 }
 
 let gitCalls;
+let gitCwds;
+// stdout per git subcommand ("worktree list", "status", "rev-list"); throws when an Error.
+let gitOutputs;
 beforeEach(() => {
   jest.clearAllMocks();
   gitCalls = [];
+  gitCwds = [];
+  gitOutputs = {};
   delete process.env.CLAUDE_BIN;
   delete process.env.REVIEW_CLAUDE_MODEL;
   resolveRepoPath.mockReturnValue('/repos/everfit-api');
   fs.existsSync.mockImplementation(p => !String(p).includes('pr-followup/everfit-api-21537') || String(p).endsWith('SKILL.md'));
   execFile.mockImplementation((cmd, args, opts, cb) => {
     gitCalls.push(args);
-    cb(null, { stdout: '', stderr: '' });
+    gitCwds.push(opts.cwd);
+    const out = gitOutputs[args.slice(0, 2).join(' ')] ?? gitOutputs[args[0]] ?? '';
+    if (out instanceof Error) return cb(out);
+    cb(null, { stdout: out, stderr: '' });
   });
 });
+
+const WORKTREE_LIST = [
+  'worktree /repos/everfit-api',
+  'HEAD aaa',
+  'branch refs/heads/master',
+  '',
+  'worktree /repos/everfit-api-feat-UP-1-x',
+  'HEAD bbb',
+  'branch refs/heads/feat/UP-1-x',
+  '',
+  'worktree /repos/everfit-api-detached',
+  'HEAD ccc',
+  'detached',
+  '',
+].join('\n');
+
+const tick = async () => {
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+};
 
 describe('extractFollowUpSummary', () => {
   test('returns the text between the markers', () => {
@@ -103,7 +131,7 @@ describe('runPrFollowUp', () => {
     const result = await p;
 
     expect(result).toEqual({ ok: true, summary: '*Fixed:* x', output: expect.any(String) });
-    expect(gitCalls[0]).toEqual(['fetch', 'origin', 'feat/UP-1-x']);
+    expect(gitCalls.slice(0, 3)).toEqual([['worktree', 'prune'], ['fetch', 'origin', 'feat/UP-1-x'], ['worktree', 'list', '--porcelain']]);
     expect(gitCalls.find(a => a[0] === 'worktree' && a[1] === 'add')).toEqual(['worktree', 'add', '-B', 'feat/UP-1-x', expect.stringMatching(/everfit-api-21537$/), 'origin/feat/UP-1-x']);
     expect(gitCalls[gitCalls.length - 1].slice(0, 3)).toEqual(['worktree', 'remove', '--force']);
   });
@@ -182,5 +210,120 @@ describe('runPrFollowUp', () => {
     await new Promise(r => setImmediate(r));
     child.emit('error', new Error('spawn claude EACCES'));
     expect(await p).toEqual({ ok: false, error: 'spawn claude EACCES' });
+  });
+  describe('when the branch is already checked out', () => {
+    test('runs in that worktree after fast-forwarding it, and never adds or removes a worktree', async () => {
+      gitOutputs['worktree list'] = WORKTREE_LIST;
+      gitOutputs['rev-list'] = '0\n';
+      const child = fakeChild();
+      spawn.mockReturnValue(child);
+      const p = run();
+      await tick();
+      await tick();
+
+      expect(spawn.mock.calls[0][2].cwd).toBe('/repos/everfit-api-feat-UP-1-x');
+      child.emit('close', 0);
+      expect((await p).ok).toBe(true);
+
+      const inCheckout = gitCalls.filter((_, i) => gitCwds[i] === '/repos/everfit-api-feat-UP-1-x');
+      expect(inCheckout).toEqual([
+        ['status', '--porcelain', '--untracked-files=no'],
+        ['rev-list', '--count', 'origin/feat/UP-1-x..HEAD'],
+        ['merge', '--ff-only', 'origin/feat/UP-1-x'],
+      ]);
+      expect(gitCalls.find(a => a[0] === 'worktree' && (a[1] === 'add' || a[1] === 'remove'))).toBeUndefined();
+      expect(fs.symlinkSync).not.toHaveBeenCalled();
+    });
+
+    test('runs in the main clone when the branch is checked out there', async () => {
+      gitOutputs['worktree list'] = 'worktree /repos/everfit-api\nHEAD aaa\nbranch refs/heads/feat/UP-1-x\n';
+      const child = fakeChild();
+      spawn.mockReturnValue(child);
+      const p = run();
+      await tick();
+      await tick();
+      expect(spawn.mock.calls[0][2].cwd).toBe('/repos/everfit-api');
+      child.emit('close', 0);
+      await p;
+      expect(gitCalls.find(a => a[0] === 'worktree' && a[1] === 'add')).toBeUndefined();
+    });
+
+    test('does not match a branch whose name only starts the same', async () => {
+      gitOutputs['worktree list'] = 'worktree /repos/other\nHEAD aaa\nbranch refs/heads/feat/UP-1-x-v2\n';
+      const child = fakeChild();
+      spawn.mockReturnValue(child);
+      const p = run();
+      await tick();
+      expect(spawn.mock.calls[0][2].cwd).toMatch(/pr-followup\/everfit-api-21537$/);
+      child.emit('close', 0);
+      await p;
+    });
+
+    test('refuses when that checkout has uncommitted changes', async () => {
+      gitOutputs['worktree list'] = WORKTREE_LIST;
+      gitOutputs.status = ' M src/a.js\n';
+      const result = await run();
+      expect(result).toEqual({
+        ok: false,
+        error: 'feat/UP-1-x is checked out at /repos/everfit-api-feat-UP-1-x with uncommitted changes — commit or stash them there, then react again',
+      });
+      expect(spawn).not.toHaveBeenCalled();
+      expect(gitCalls.find(a => a[0] === 'merge')).toBeUndefined();
+    });
+
+    test('refuses when that checkout has commits not on origin', async () => {
+      gitOutputs['worktree list'] = WORKTREE_LIST;
+      gitOutputs['rev-list'] = '2\n';
+      const result = await run();
+      expect(result).toEqual({
+        ok: false,
+        error: 'feat/UP-1-x is checked out at /repos/everfit-api-feat-UP-1-x with 2 commit(s) not on origin — push or drop them there, then react again',
+      });
+      expect(spawn).not.toHaveBeenCalled();
+    });
+
+    test('refuses when the fast-forward fails', async () => {
+      gitOutputs['worktree list'] = WORKTREE_LIST;
+      gitOutputs.merge = Object.assign(new Error('x'), { stderr: 'fatal: Not possible to fast-forward, aborting.' });
+      const result = await run();
+      expect(result.ok).toBe(false);
+      expect(result.error).toBe("couldn't fast-forward feat/UP-1-x at /repos/everfit-api-feat-UP-1-x to origin/feat/UP-1-x: fatal: Not possible to fast-forward, aborting.");
+      expect(spawn).not.toHaveBeenCalled();
+    });
+
+    test('reports a failing worktree list as a checkout failure', async () => {
+      gitOutputs['worktree list'] = Object.assign(new Error('x'), { stderr: 'fatal: not a git repository' });
+      const result = await run();
+      expect(result).toEqual({ ok: false, error: "couldn't check out feat/UP-1-x: fatal: not a git repository" });
+      expect(spawn).not.toHaveBeenCalled();
+    });
+
+    test('removes the borrowed ship-pr skill from that checkout afterwards', async () => {
+      gitOutputs['worktree list'] = WORKTREE_LIST;
+      fs.existsSync.mockImplementation(p => !String(p).startsWith('/repos/everfit-api-feat-UP-1-x') && !String(p).includes('pr-followup'));
+      const child = fakeChild();
+      spawn.mockReturnValue(child);
+      const p = run();
+      await tick();
+      await tick();
+      expect(fs.cpSync).toHaveBeenCalledWith('/repos/everfit-api/.claude/skills/ship-pr', '/repos/everfit-api-feat-UP-1-x/.claude/skills/ship-pr', { recursive: true });
+      child.emit('close', 0);
+      await p;
+      expect(fs.rmSync).toHaveBeenCalledWith('/repos/everfit-api-feat-UP-1-x/.claude/skills/ship-pr', { recursive: true, force: true });
+    });
+
+    test('leaves the checkout\'s own ship-pr skill alone', async () => {
+      gitOutputs['worktree list'] = WORKTREE_LIST;
+      fs.existsSync.mockImplementation(p => !String(p).includes('pr-followup'));
+      const child = fakeChild();
+      spawn.mockReturnValue(child);
+      const p = run();
+      await tick();
+      await tick();
+      child.emit('close', 0);
+      await p;
+      expect(fs.cpSync).not.toHaveBeenCalled();
+      expect(fs.rmSync).not.toHaveBeenCalled();
+    });
   });
 });

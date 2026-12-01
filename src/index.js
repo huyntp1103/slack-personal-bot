@@ -600,10 +600,16 @@ async function runClearMessageCommand(text, channelId, responseUrl) {
   if (!(await postToChannel(channelId, result))) await ephemeral(result);
 }
 
+/** The channels/DMs pass of `/clear-notification` is off unless CLEAR_NOTIFICATIONS_CHANNELS is `true`/`1`/`on`/`yes`. */
+function clearNotificationChannelsEnabled() {
+  return ['true', '1', 'on', 'yes'].includes((process.env.CLEAR_NOTIFICATIONS_CHANNELS || '').trim().toLowerCase());
+}
+
 /**
- * `/clear-notification` — marks as read every conversation with at least one unread message from
- * the user/bot/agent IDs in `CLEAR_NOTIFICATIONS_FROM` (comma-separated). Mark as read only; a
- * everything else unread in that conversation is marked read with it (see `markAgentMessagesRead`).
+ * `/clear-notification` — marks as read every followed thread with at least one unread reply from
+ * the user/bot/agent IDs in `CLEAR_NOTIFICATIONS_FROM` (comma-separated). Mark as read only.
+ * The channels/DMs pass (`markAgentMessagesRead`) is slow and rarely finds anything, so it runs
+ * only when `CLEAR_NOTIFICATIONS_CHANNELS` is on.
  */
 async function runClearNotificationsCommand(responseUrl) {
   const ephemeral = message => postToResponseUrl(responseUrl, { response_type: 'ephemeral', text: message });
@@ -614,11 +620,15 @@ async function runClearNotificationsCommand(responseUrl) {
   }
 
   // Threads first: they're quick and they are what the Activity badge mostly counts, so that result
-  // is posted right away; the channels/DMs part follows in a second ephemeral.
+  // is posted right away; the channels/DMs part (when switched on) follows in a second ephemeral.
   const threads = await markAgentThreadsRead(ids);
   const threadLine = threads.error && !threads.checked
     ? `Threads: could not read them (${threads.error})`
     : `Threads: marked ${threads.marked} of ${threads.checked} with unread replies${threads.skipped ? ` (${threads.skipped} not from the listed ids)` : ''}${threads.failed ? ` — ${threads.failed} failed (${threads.error})` : ''}`;
+  if (!clearNotificationChannelsEnabled()) {
+    await ephemeral(`${threadLine}.`);
+    return;
+  }
   await ephemeral(`${threadLine}.\n⏳ Now checking channels and DMs…`);
 
   const { checked, marked, skipped, failed, rateLimited } = await markAgentMessagesRead(ids);

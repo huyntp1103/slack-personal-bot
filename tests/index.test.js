@@ -779,9 +779,12 @@ describe('POST /slack/commands — /clear-notification', () => {
   const lastText = () => JSON.parse(fetchMock.mock.calls.at(-1)[1].body).text;
   const textAt = i => JSON.parse(fetchMock.mock.calls[i][1].body).text;
 
+  let savedChannels;
   beforeEach(() => {
     saved = process.env.CLEAR_NOTIFICATIONS_FROM;
+    savedChannels = process.env.CLEAR_NOTIFICATIONS_CHANNELS;
     process.env.CLEAR_NOTIFICATIONS_FROM = 'W1, A2 ,';
+    process.env.CLEAR_NOTIFICATIONS_CHANNELS = 'true';
     fetchMock = jest.fn().mockResolvedValue({ ok: true });
     global.fetch = fetchMock;
     markAgentMessagesRead.mockReset().mockResolvedValue({ checked: 3, marked: 2, skipped: 1, failed: 0, rateLimited: 0 });
@@ -790,6 +793,34 @@ describe('POST /slack/commands — /clear-notification', () => {
   afterEach(() => {
     delete global.fetch;
     if (saved === undefined) delete process.env.CLEAR_NOTIFICATIONS_FROM; else process.env.CLEAR_NOTIFICATIONS_FROM = saved;
+    if (savedChannels === undefined) delete process.env.CLEAR_NOTIFICATIONS_CHANNELS; else process.env.CLEAR_NOTIFICATIONS_CHANNELS = savedChannels;
+  });
+
+  test.each([[undefined], [''], ['false'], ['off'], ['nope']])('CLEAR_NOTIFICATIONS_CHANNELS=%p → threads only, one reply, no channels/DMs scan', async value => {
+    if (value === undefined) delete process.env.CLEAR_NOTIFICATIONS_CHANNELS; else process.env.CLEAR_NOTIFICATIONS_CHANNELS = value;
+    await send();
+    await waitUntil(() => fetchMock.mock.calls.length > 0);
+    await new Promise(r => setTimeout(r, 20));
+    expect(markAgentThreadsRead).toHaveBeenCalledWith(['W1', 'A2']);
+    expect(markAgentMessagesRead).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(textAt(0)).toBe('Threads: marked 3 of 4 with unread replies (1 not from the listed ids).');
+  });
+
+  test.each([['1'], ['ON'], [' yes ']])('CLEAR_NOTIFICATIONS_CHANNELS=%p turns the channels/DMs scan on', async value => {
+    process.env.CLEAR_NOTIFICATIONS_CHANNELS = value;
+    await send();
+    await waitUntil(() => fetchMock.mock.calls.length > 1);
+    expect(markAgentMessagesRead).toHaveBeenCalledWith(['W1', 'A2']);
+  });
+
+  test('with the channels/DMs scan off, a thread API error is still reported', async () => {
+    delete process.env.CLEAR_NOTIFICATIONS_CHANNELS;
+    markAgentThreadsRead.mockResolvedValueOnce({ checked: 0, marked: 0, skipped: 0, failed: 0, error: 'not_allowed_token_type' });
+    await send();
+    await waitUntil(() => fetchMock.mock.calls.length > 0);
+    expect(textAt(0)).toBe('Threads: could not read them (not_allowed_token_type).');
+    expect(markAgentMessagesRead).not.toHaveBeenCalled();
   });
 
   test('posts the thread result first, then the channels/DMs result', async () => {

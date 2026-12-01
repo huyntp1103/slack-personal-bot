@@ -63,26 +63,77 @@ async function git(cwd, args) {
   return execFileAsync('git', args, { cwd, maxBuffer: 10 * 1024 * 1024 });
 }
 
+const errorText = err => (err.stderr || err.message || '').toString().trim().slice(-500);
+
 /**
- * Checks the PR branch out in its own worktree, so the clone I work in is never
- * touched. Resolves `{ ok, dir }` or `{ ok: false, error }`.
+ * The checkout that already has `branch` checked out — the clone itself or one
+ * of its worktrees — or null. git refuses a second checkout of the same branch.
  */
-async function prepareWorktree(repoPath, pr, headRef) {
+async function findCheckout(repoPath, branch) {
+  const { stdout } = await git(repoPath, ['worktree', 'list', '--porcelain']);
+  for (const entry of String(stdout || '').split(/\n\s*\n/)) {
+    const lines = entry.split('\n').map(l => l.trim());
+    const dir = lines.find(l => l.startsWith('worktree '))?.slice('worktree '.length);
+    if (dir && lines.includes(`branch refs/heads/${branch}`)) return dir;
+  }
+  return null;
+}
+
+/**
+ * Runs in a checkout I already have of the PR branch. Only when it is safe to:
+ * no uncommitted tracked changes (they'd end up mixed with the fixes) and no
+ * local commits missing from origin (the force-push would ship them). Then it is
+ * fast-forwarded to origin so the run starts from what the PR shows.
+ */
+async function useExistingCheckout(dir, headRef) {
+  const where = `${headRef} is checked out at ${dir}`;
+  const { stdout: dirty } = await git(dir, ['status', '--porcelain', '--untracked-files=no']);
+  if (String(dirty || '').trim()) {
+    return { ok: false, error: `${where} with uncommitted changes — commit or stash them there, then react again` };
+  }
+  const { stdout: ahead } = await git(dir, ['rev-list', '--count', `origin/${headRef}..HEAD`]);
+  const count = Number(String(ahead || '').trim()) || 0;
+  if (count > 0) {
+    return { ok: false, error: `${where} with ${count} commit(s) not on origin — push or drop them there, then react again` };
+  }
+  try {
+    await git(dir, ['merge', '--ff-only', `origin/${headRef}`]);
+  } catch (err) {
+    return { ok: false, error: `couldn't fast-forward ${headRef} at ${dir} to origin/${headRef}: ${errorText(err)}` };
+  }
+  return { ok: true, dir, temporary: false };
+}
+
+/**
+ * Gets a checkout of the PR branch to run in. Normally a temporary worktree, so
+ * the clone I work in is never touched; when the branch is already checked out
+ * (in the clone or in one of my worktrees) git won't check it out twice, so that
+ * checkout is used instead. Resolves `{ ok, dir, temporary }` or `{ ok: false, error }`.
+ */
+async function prepareCheckout(repoPath, pr, headRef) {
   const dir = path.join(os.tmpdir(), 'pr-followup', `${pr.repo}-${pr.number}`);
   try {
     if (fs.existsSync(dir)) {
       await git(repoPath, ['worktree', 'remove', '--force', dir]).catch(() => fs.rmSync(dir, { recursive: true, force: true }));
-      await git(repoPath, ['worktree', 'prune']).catch(() => {});
     }
+    // Forget worktrees whose folder is gone, so they don't count as "checked out".
+    await git(repoPath, ['worktree', 'prune']).catch(() => {});
     await git(repoPath, ['fetch', 'origin', headRef]);
+
+    const existing = await findCheckout(repoPath, headRef);
+    if (existing) {
+      console.log(`[FollowUp] ${headRef} is already checked out at ${existing} — running there`);
+      return await useExistingCheckout(existing, headRef);
+    }
+
     fs.mkdirSync(path.dirname(dir), { recursive: true });
     await git(repoPath, ['worktree', 'add', '-B', headRef, dir, `origin/${headRef}`]);
     await git(dir, ['branch', '--set-upstream-to', `origin/${headRef}`]).catch(() => {});
     const modules = path.join(repoPath, 'node_modules');
     if (fs.existsSync(modules)) fs.symlinkSync(modules, path.join(dir, 'node_modules'), 'dir');
-    return { ok: true, dir };
+    return { ok: true, dir, temporary: true };
   } catch (err) {
-    return { ok: false, error: `couldn't check out ${headRef}: ${(err.stderr || err.message || '').toString().trim().slice(-500)}` };
+    return { ok: false, error: `couldn't check out ${headRef}: ${errorText(err)}` };
   }
 }
 
@@ -109,23 +160,32 @@ async function runPrFollowUp(prUrl, { headRef, ticket, model } = {}) {
   if (!headRef) return { ok: false, error: 'could not read the PR head branch from GitHub' };
 
   const repoPath = resolveRepoPath(pr.repo);
-  const wt = await prepareWorktree(repoPath, pr, headRef);
+  const wt = await prepareCheckout(repoPath, pr, headRef);
   if (!wt.ok) return wt;
 
+  let borrowedSkill = null;
   try {
     if (!fs.existsSync(path.join(wt.dir, SKILL_PATH))) {
       // An older PR branch predates the skill — borrow the clone's copy. It stays
-      // untracked (ship-pr only commits files it edited) and goes with the worktree.
+      // untracked (ship-pr only commits files it edited) and is removed afterwards.
       const skillDir = path.dirname(SKILL_PATH);
       const source = path.join(repoPath, skillDir);
       if (!fs.existsSync(path.join(repoPath, SKILL_PATH))) {
         return { ok: false, error: `ship-pr skill not found in ${pr.repo}@${headRef} or in the clone's checked-out branch (${SKILL_PATH})` };
       }
-      fs.cpSync(source, path.join(wt.dir, skillDir), { recursive: true });
+      borrowedSkill = path.join(wt.dir, skillDir);
+      fs.cpSync(source, borrowedSkill, { recursive: true });
     }
     return await spawnClaude(prUrl, wt.dir, ticket, model);
   } finally {
-    await removeWorktree(repoPath, wt.dir);
+    if (wt.temporary) {
+      await removeWorktree(repoPath, wt.dir);
+    } else if (borrowedSkill) {
+      // My own checkout: take back the copy so it doesn't linger as untracked files.
+      try { fs.rmSync(borrowedSkill, { recursive: true, force: true }); } catch (err) {
+        console.log(`[FollowUp] couldn't remove borrowed skill ${borrowedSkill}: ${err.message}`);
+      }
+    }
   }
 }
 
