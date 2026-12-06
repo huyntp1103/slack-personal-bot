@@ -1,0 +1,41 @@
+tests/review.test.js
+  s_2a01cb6fbe8883::t_b348b4cc4d0090 85-99
+src/scheduler.js
+  s_2a01cb6fbe8883::t_7677f7cdbc7e30 1-41
+tests/index.test.js
+  s_2a01cb6fbe8883::t_4076a5a489f5e2 21,69,2178-2179,2183-2184,2186-2203
+  s_2a01cb6fbe8883::t_ff5086578e460c 879-942
+src/review.js
+  s_2a01cb6fbe8883::t_ca4d59d112c7e8 202-205,211-217
+src/slack.js
+  s_2a01cb6fbe8883::t_7eee9452224ea3 578
+  s_2a01cb6fbe8883::t_4076a5a489f5e2 579-602,796
+tests/scheduler.test.js
+  s_2a01cb6fbe8883::t_ff5086578e460c 1-74
+src/index.js
+  s_2a01cb6fbe8883::t_b291288303afb7 16,617,625,632-647,652-679,2225-2230,2234-2236
+  s_2a01cb6fbe8883::t_4076a5a489f5e2 8,1567,1578-1588
+.env.example
+  s_2a01cb6fbe8883::t_30d9f27e6a7980 82-83
+  s_2a01cb6fbe8883::t_6080c5c4e28748 39-40
+CLAUDE.md
+  s_2a01cb6fbe8883::t_6e8e0a944ec1a3 70,139
+  s_2a01cb6fbe8883::t_46b5ee6cd9f9d5 209
+  s_2a01cb6fbe8883::t_30d9f27e6a7980 27,75,183
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3f568f256f58de828a6dfdfc73c451fdac30c514",
+  "prompts": {},
+  "sessions": {
+    "s_2a01cb6fbe8883": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7772f74f-6bb8-4844-8750-55b17fb12113",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": null
+    }
+  }
+}
