@@ -4,12 +4,28 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('crypto');
-const { resolveRepoPath } = require('./review');
+const { resolveRepoPath, resolveSkillWorkdir } = require('./review');
 
 // Repo whose `client-report` skill (.claude/skills/client-report/SKILL.md) the 👀
 // reaction in the client-report channels runs. Cloned under REVIEW_REPO_ROOT.
 const CLIENT_REPORT_REPO = 'everfit-api';
 const SKILL_PATH = path.join('.claude', 'skills', 'client-report', 'SKILL.md');
+
+/**
+ * Directory the skill runs in. The skill now lives in the everfit-core-foundry
+ * workspace (`<foundry>/.claude/skills/client-report`, run from the foundry root,
+ * notes saved under `<foundry>/client-reports/`), two levels above the clone
+ * (`<foundry>/repos/everfit-api`). Order: `CLIENT_REPORT_WORKDIR` override →
+ * that foundry root when it holds the skill → the clone itself (skill kept in
+ * the repo, as before). Null when there is no clone.
+ *
+ * @returns {string|null}
+ */
+function clientReportWorkdir() {
+  if (!resolveRepoPath(CLIENT_REPORT_REPO)) return null;
+  const override = (process.env.CLIENT_REPORT_WORKDIR || '').trim();
+  return override || resolveSkillWorkdir(CLIENT_REPORT_REPO, 'client-report');
+}
 
 const SUMMARY_START = 'CLIENT_REPORT_SUMMARY_START';
 const SUMMARY_END = 'CLIENT_REPORT_SUMMARY_END';
@@ -81,7 +97,8 @@ function extractSessionId(messages) {
   return null;
 }
 
-const NOTE_PATH_RE = /ai-agents-output\/client-reports-checking\/[^\s`'"<>|*]+?\.md/g;
+const NOTE_PATH_RE = /(?:ai-agents-output\/client-reports-checking|client-reports\/checking)\/[^\s`'"<>|*]+?\.md/g;
+const NOTE_DIRS = [['ai-agents-output', 'client-reports-checking'], ['client-reports', 'checking']];
 
 /**
  * Every saved-note path (`ai-agents-output/client-reports-checking/...md`) the
@@ -110,12 +127,12 @@ function extractNotePaths(messages) {
  * @returns {{ok: boolean, missing?: boolean, error?: string}}
  */
 function deleteClientReportNote(relPath) {
-  const repoPath = resolveRepoPath(CLIENT_REPORT_REPO);
-  if (!repoPath) return { ok: false, error: `no local clone for "${CLIENT_REPORT_REPO}"` };
+  const workdir = clientReportWorkdir();
+  if (!workdir) return { ok: false, error: `no local clone for "${CLIENT_REPORT_REPO}"` };
 
-  const notesDir = path.resolve(repoPath, 'ai-agents-output', 'client-reports-checking');
-  const full = path.resolve(repoPath, relPath);
-  if (!full.startsWith(notesDir + path.sep) || !full.endsWith('.md')) {
+  const full = path.resolve(workdir, relPath);
+  const inNotesDir = NOTE_DIRS.some(dir => full.startsWith(path.resolve(workdir, ...dir) + path.sep));
+  if (!inNotesDir || !full.endsWith('.md')) {
     return { ok: false, error: `refusing to delete outside client-reports-checking: ${relPath}` };
   }
   try {
@@ -180,8 +197,9 @@ function clientReportSkipReason() {
   if (!repoPath) {
     return `no local clone for "${CLIENT_REPORT_REPO}" (REVIEW_REPO_ROOT=${process.env.REVIEW_REPO_ROOT || 'unset'})`;
   }
-  if (!fs.existsSync(path.join(repoPath, SKILL_PATH))) {
-    return `client-report skill not found at ${path.join(repoPath, SKILL_PATH)}`;
+  const workdir = clientReportWorkdir();
+  if (!fs.existsSync(path.join(workdir, SKILL_PATH))) {
+    return `client-report skill not found at ${path.join(workdir, SKILL_PATH)}`;
   }
   return null;
 }
@@ -208,7 +226,7 @@ function runClientReport(slackUrl, { model, hint, resumeSessionId, runKey } = {}
   const skipReason = clientReportSkipReason();
   if (skipReason) return Promise.resolve({ ok: false, error: skipReason });
 
-  const repoPath = resolveRepoPath(CLIENT_REPORT_REPO);
+  const repoPath = clientReportWorkdir();
   const bin = process.env.CLAUDE_BIN || 'claude';
   const resuming = Boolean(hint && resumeSessionId);
   const sessionId = resuming ? resumeSessionId : randomUUID();

@@ -199,18 +199,40 @@ function isRepoAllowed(repo) {
 }
 
 /**
- * Resolves the local clone for a GitHub repo name: `REVIEW_REPO_ROOT/<repo>`.
- * Returns null when REVIEW_REPO_ROOT is unset or the directory isn't a git repo —
- * the bot then skips the review instead of running Claude in the wrong place.
+ * Resolves the local clone for a GitHub repo name: `<root>/<repo>` for the first
+ * root in REVIEW_REPO_ROOT (comma-separated, checked in order) that holds a git
+ * repo of that name. Returns null when REVIEW_REPO_ROOT is unset or no root has
+ * it — the bot then skips the review instead of running Claude in the wrong place.
  *
  * @param {string} repo
  * @returns {string|null}
  */
 function resolveRepoPath(repo) {
-  const root = process.env.REVIEW_REPO_ROOT;
-  if (!root || !repo) return null;
-  const repoPath = path.join(root, repo);
-  return fs.existsSync(path.join(repoPath, '.git')) ? repoPath : null;
+  if (!repo) return null;
+  const roots = (process.env.REVIEW_REPO_ROOT || '').split(',').map((r) => r.trim()).filter(Boolean);
+  for (const root of roots) {
+    const repoPath = path.join(root, repo);
+    if (fs.existsSync(path.join(repoPath, '.git'))) return repoPath;
+  }
+  return null;
+}
+
+/**
+ * Directory a repo-level skill runs in. The skills now live in the
+ * everfit-core-foundry workspace (`<foundry>/.claude/skills/<skill>`, run from
+ * the foundry root), two levels above the clone (`<foundry>/repos/<repo>`).
+ * Returns that foundry root when it holds the skill, else the clone itself (a
+ * skill kept in the repo, as before). Null when there is no clone.
+ *
+ * @param {string} repo
+ * @param {string} skill - skill folder name, e.g. `client-report`
+ * @returns {string|null}
+ */
+function resolveSkillWorkdir(repo, skill) {
+  const repoPath = resolveRepoPath(repo);
+  if (!repoPath) return null;
+  const foundry = path.resolve(repoPath, '..', '..');
+  return fs.existsSync(path.join(foundry, '.claude', 'skills', skill, 'SKILL.md')) ? foundry : repoPath;
 }
 
 /**
@@ -445,6 +467,7 @@ module.exports = {
   cancelReview,
   parsePrUrl,
   resolveRepoPath,
+  resolveSkillWorkdir,
   isRepoAllowed,
   reviewSkipReason,
   extractCommentUrl,

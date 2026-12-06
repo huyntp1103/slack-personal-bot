@@ -465,3 +465,15 @@ describe('startTechBlogScheduler', () => {
     err.mockRestore();
   });
 });
+
+describe('read-tech-blog skill in the foundry root', () => {
+  const FOUNDRY = '/Users/me/foundry';
+  const FOUNDRY_SKILL = path.join(FOUNDRY, '.claude', 'skills', 'read-tech-blog', 'SKILL.md');
+
+  test('is found there and claude runs in the foundry root', async () => {
+    const foundryRepo = path.join(FOUNDRY, 'repos', 'everfit-api');
+    process.env.REVIEW_REPO_ROOT = path.join(FOUNDRY, 'repos');
+    fs.existsSync.mockImplementation(p => p === path.join(foundryRepo, '.git') || p === FOUNDRY_SKILL);
+    expect(readTechBlogSkipReason()).toBeNull();
+  });
+});

@@ -25,6 +25,13 @@ const {
 const REPO_ROOT = '/Users/me/Everfit';
 const REPO = path.join(REPO_ROOT, 'everfit-api');
 const SKILL = path.join(REPO, '.claude', 'skills', 'client-report', 'SKILL.md');
+// Foundry layout: <foundry>/repos/everfit-api, skill at <foundry>/.claude/skills/...
+const FOUNDRY = '/Users/me/foundry';
+const FOUNDRY_ROOT = path.join(FOUNDRY, 'repos');
+const FOUNDRY_REPO = path.join(FOUNDRY_ROOT, 'everfit-api');
+const FOUNDRY_SKILL = path.join(FOUNDRY, '.claude', 'skills', 'client-report', 'SKILL.md');
+// The default layout has no skill above the clone, so the clone stays the workdir.
+const ABOVE_CLONE_SKILL = path.join('/Users/me', '.claude', 'skills', 'client-report', 'SKILL.md');
 const LINK = 'https://everfitt.slack.com/archives/C03H5DCAZ45/p1774413157652859';
 
 function fakeChild() {
@@ -42,7 +49,8 @@ beforeEach(() => {
   delete process.env.REVIEW_PERMISSION_MODE;
   delete process.env.CLAUDE_BIN;
   delete process.env.REVIEW_TIMEOUT_MINUTES;
-  fs.existsSync.mockReturnValue(true);
+  delete process.env.CLIENT_REPORT_WORKDIR;
+  fs.existsSync.mockImplementation(p => p !== ABOVE_CLONE_SKILL);
 });
 
 describe('extractClientReportSummary', () => {
@@ -95,8 +103,52 @@ describe('clientReportSkipReason', () => {
   });
 
   test('explains a clone without the skill', () => {
-    fs.existsSync.mockImplementation(p => p !== SKILL);
+    fs.existsSync.mockImplementation(p => p !== SKILL && p !== ABOVE_CLONE_SKILL);
     expect(clientReportSkipReason()).toBe(`client-report skill not found at ${SKILL}`);
+  });
+});
+
+describe('foundry layout (skill above the clone)', () => {
+  beforeEach(() => {
+    process.env.REVIEW_REPO_ROOT = FOUNDRY_ROOT;
+    // The clone has no skill of its own; only the foundry root does.
+    fs.existsSync.mockImplementation(p => p !== path.join(FOUNDRY_REPO, '.claude', 'skills', 'client-report', 'SKILL.md'));
+  });
+
+  test('can run: the skill is found in the foundry root', () => {
+    expect(clientReportSkipReason()).toBeNull();
+  });
+
+  test('explains a missing skill with the foundry path', () => {
+    fs.existsSync.mockImplementation(p => p !== FOUNDRY_SKILL && !p.startsWith(FOUNDRY_REPO + path.sep + '.claude'));
+    expect(clientReportSkipReason()).toBe(`client-report skill not found at ${path.join(FOUNDRY_REPO, '.claude', 'skills', 'client-report', 'SKILL.md')}`);
+  });
+
+  test('spawns claude in the foundry root', async () => {
+    const child = fakeChild();
+    spawn.mockReturnValue(child);
+    const promise = runClientReport(LINK);
+    child.emit('close', 0);
+    await promise;
+    expect(spawn).toHaveBeenCalledWith(expect.any(String), expect.any(Array), expect.objectContaining({ cwd: FOUNDRY }));
+  });
+
+  test('CLIENT_REPORT_WORKDIR overrides the location', async () => {
+    process.env.CLIENT_REPORT_WORKDIR = ' /custom/dir ';
+    const child = fakeChild();
+    spawn.mockReturnValue(child);
+    const promise = runClientReport(LINK);
+    child.emit('close', 0);
+    await promise;
+    expect(spawn).toHaveBeenCalledWith(expect.any(String), expect.any(Array), expect.objectContaining({ cwd: '/custom/dir' }));
+  });
+
+  test('extractNotePaths + delete understand client-reports/checking notes', () => {
+    const note = 'client-reports/checking/training/a.md';
+    expect(extractNotePaths([{ text: 'root' }, { text: `File đã lưu: \`${note}\`` }])).toEqual([note]);
+    expect(deleteClientReportNote(note)).toEqual({ ok: true });
+    expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(FOUNDRY, note));
+    expect(deleteClientReportNote('client-reports/done/a.md').ok).toBe(false);
   });
 });
 

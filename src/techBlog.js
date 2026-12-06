@@ -3,7 +3,7 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const { resolveRepoPath } = require('./review');
+const { resolveSkillWorkdir } = require('./review');
 
 // Repo whose `read-tech-blog` skill (.claude/skills/read-tech-blog/SKILL.md) the
 // Save button runs. Cloned under REVIEW_REPO_ROOT.
@@ -327,7 +327,8 @@ async function runTechBlogScan(day, { model } = {}) {
 
 /** Why the read-tech-blog skill can't run, or null when it can. */
 function readTechBlogSkipReason() {
-  const repoPath = resolveRepoPath(TECH_BLOG_REPO);
+  // The skill lives in the everfit-core-foundry root when it holds it, else in the clone.
+  const repoPath = resolveSkillWorkdir(TECH_BLOG_REPO, 'read-tech-blog');
   if (!repoPath) {
     return `no local clone for "${TECH_BLOG_REPO}" (REVIEW_REPO_ROOT=${process.env.REVIEW_REPO_ROOT || 'unset'})`;
   }
@@ -366,7 +367,7 @@ async function runReadTechBlog(url, { model } = {}) {
   args.push('--model', readModel);
 
   console.log(`[TechBlog] saving ${url}`);
-  const run = await runClaude(args, resolveRepoPath(TECH_BLOG_REPO));
+  const run = await runClaude(args, resolveSkillWorkdir(TECH_BLOG_REPO, 'read-tech-blog'));
   if (run.error) return { ok: false, error: run.error };
   if (run.code !== 0 && !run.stdout.trim()) return { ok: false, error: failureTail(run) };
 

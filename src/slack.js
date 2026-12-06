@@ -576,6 +576,31 @@ async function deleteMessage(channel, ts, { ignoreDryRun = false } = {}) {
 }
 
 /**
+ * Deletes one message whoever wrote it: tries the bot token first (works for the
+ * bot's own messages), then the user token (works for mine, needs the
+ * `chat:write` user scope). Ignores DRY_RUN — the trigger is an explicit 🗑️.
+ *
+ * @param {string} channel
+ * @param {string} ts
+ * @returns {Promise<{ok: boolean, error?: string}>}
+ */
+async function deleteAnyMessage(channel, ts) {
+  try {
+    await slack.chat.delete({ channel, ts });
+    return { ok: true };
+  } catch (botErr) {
+    try {
+      await userClient.chat.delete({ channel, ts });
+      return { ok: true };
+    } catch (userErr) {
+      const error = userErr.data?.error || userErr.message;
+      console.log(`[Slack] deleteAnyMessage(${channel}, ${ts}) failed:`, error);
+      return { ok: false, error };
+    }
+  }
+}
+
+/**
  * Deletes a whole thread — every reply, then the root — for real (ignores
  * DRY_RUN; meant for my own private channels). The bot's own messages go
  * through the bot token; anyone else's (my hints) need the user token, which
@@ -768,6 +793,7 @@ module.exports = {
   preview,
   reactToMessage,
   deleteMessage,
+  deleteAnyMessage,
   clearChannelHistory,
   markAgentMessagesRead,
   markAgentThreadsRead,

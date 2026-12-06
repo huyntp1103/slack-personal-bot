@@ -18,6 +18,7 @@ jest.mock('../src/slack', () => ({
   replaceOriginal: jest.fn(),
   reactToMessage: jest.fn(),
   deleteMessage: jest.fn(),
+  deleteAnyMessage: jest.fn(),
   fetchThreadReply: jest.fn(),
   deleteStartingReviewMessages: jest.fn(),
   clearChannelHistory: jest.fn(),
@@ -65,7 +66,7 @@ jest.mock('../src/review', () => ({
 const { clearChannelHistory, markAgentMessagesRead, markAgentThreadsRead, deleteThread } = require('../src/slack');
 const { deleteClientReportNote } = require('../src/clientReport');
 const { transitionIssue, addComment, getIssue, getIssueSummary } = require('../src/jira');
-const { fetchMessage, searchMyMessages, preview, replyToThread, buildThreadLink, respondEphemeral, replaceOriginal, reactToMessage, deleteMessage, fetchThreadReply, deleteStartingReviewMessages } = require('../src/slack');
+const { fetchMessage, searchMyMessages, preview, replyToThread, buildThreadLink, respondEphemeral, replaceOriginal, reactToMessage, deleteMessage, deleteAnyMessage, fetchThreadReply, deleteStartingReviewMessages } = require('../src/slack');
 const { fetchPrData, fetchPrTitle, fetchPrCommits, approvePr } = require('../src/github');
 const { runPrReview, reviewSkipReason, cancelReview } = require('../src/review');
 const { runPrFollowUp, followUpSkipReason } = require('../src/prFollowUp');
@@ -872,6 +873,70 @@ describe('POST /slack/commands — /clear-notification', () => {
     expect(markAgentMessagesRead).not.toHaveBeenCalled();
     expect(markAgentThreadsRead).not.toHaveBeenCalled();
     expect(lastText()).toContain('not configured');
+  });
+});
+
+describe('runScheduledClearNotifications (hourly /clear-notification)', () => {
+  let saved, savedChannels, logSpy;
+  beforeEach(() => {
+    saved = process.env.CLEAR_NOTIFICATIONS_FROM;
+    savedChannels = process.env.CLEAR_NOTIFICATIONS_CHANNELS;
+    process.env.CLEAR_NOTIFICATIONS_FROM = 'W1, A2 ,';
+    delete process.env.CLEAR_NOTIFICATIONS_CHANNELS;
+    app.resetScheduledClearNotificationsState();
+    preview.mockClear();
+    logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    markAgentMessagesRead.mockReset().mockResolvedValue({ checked: 3, marked: 2, skipped: 1, failed: 0, rateLimited: 0 });
+    markAgentThreadsRead.mockReset().mockResolvedValue({ checked: 4, marked: 3, skipped: 1, failed: 0, error: null });
+  });
+  afterEach(() => {
+    logSpy.mockRestore();
+    if (saved === undefined) delete process.env.CLEAR_NOTIFICATIONS_FROM; else process.env.CLEAR_NOTIFICATIONS_FROM = saved;
+    if (savedChannels === undefined) delete process.env.CLEAR_NOTIFICATIONS_CHANNELS; else process.env.CLEAR_NOTIFICATIONS_CHANNELS = savedChannels;
+  });
+  const logged = () => logSpy.mock.calls.map(c => c.join(' '));
+
+  test('marks threads and logs the result — no preview, no channels/DMs scan by default', async () => {
+    await app.runScheduledClearNotifications();
+    expect(markAgentThreadsRead).toHaveBeenCalledWith(['W1', 'A2']);
+    expect(markAgentMessagesRead).not.toHaveBeenCalled();
+    expect(preview).not.toHaveBeenCalled();
+    expect(logged()).toContain('[clear-notification] scheduled: Threads: marked 3 of 4 with unread replies (1 not from the listed ids).');
+  });
+
+  test('runs the channels/DMs scan too when CLEAR_NOTIFICATIONS_CHANNELS is on', async () => {
+    process.env.CLEAR_NOTIFICATIONS_CHANNELS = 'true';
+    await app.runScheduledClearNotifications();
+    expect(markAgentMessagesRead).toHaveBeenCalledWith(['W1', 'A2']);
+    expect(logged()).toContain('[clear-notification] scheduled: ✅ Marked 2 conversations as read (3 with unread messages checked) — 1 left unread because none of their unread messages is from the listed ids.');
+  });
+
+  test('does nothing without CLEAR_NOTIFICATIONS_FROM', async () => {
+    process.env.CLEAR_NOTIFICATIONS_FROM = ' , ';
+    await app.runScheduledClearNotifications();
+    expect(markAgentThreadsRead).not.toHaveBeenCalled();
+    expect(markAgentMessagesRead).not.toHaveBeenCalled();
+  });
+
+  test('unreadable threads → one preview per failure streak, again after a success', async () => {
+    markAgentThreadsRead.mockResolvedValue({ checked: 0, marked: 0, skipped: 0, failed: 0, error: 'invalid_auth' });
+    await app.runScheduledClearNotifications();
+    await app.runScheduledClearNotifications();
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(preview).toHaveBeenCalledWith("⚠️ *Scheduled /clear-notification can't read threads* — invalid_auth. It keeps retrying every run; this is the only notice until it works again.");
+    expect(logged()).toContain('[clear-notification] scheduled: Threads: could not read them (invalid_auth).');
+
+    markAgentThreadsRead.mockResolvedValueOnce({ checked: 1, marked: 1, skipped: 0, failed: 0, error: null });
+    await app.runScheduledClearNotifications();
+    await app.runScheduledClearNotifications();
+    expect(preview).toHaveBeenCalledTimes(2);
+  });
+
+  test('a partial failure (some threads read) is logged, not previewed', async () => {
+    markAgentThreadsRead.mockResolvedValue({ checked: 5, marked: 2, skipped: 1, failed: 2, error: 'ratelimited' });
+    await app.runScheduledClearNotifications();
+    expect(preview).not.toHaveBeenCalled();
+    expect(logged()).toContain('[clear-notification] scheduled: Threads: marked 2 of 5 with unread replies (1 not from the listed ids) — 2 failed (ratelimited).');
   });
 });
 
@@ -2110,11 +2175,32 @@ describe('handleDeleteStartingReviewsReaction', () => {
     expect(deleteStartingReviewMessages).not.toHaveBeenCalled();
   });
 
-  test('ignores 🗑️ outside SLACK_REVIEW_CODE_CHANNEL', async () => {
+  test('outside SLACK_REVIEW_CODE_CHANNEL it deletes only the reacted message', async () => {
+    deleteAnyMessage.mockResolvedValue({ ok: true });
     await request(app).post('/slack/events').send(
       wastebasketPayload({ item: { type: 'message', channel: 'COTHER', ts: '1.2' } })
     );
+    await waitUntil(() => deleteAnyMessage.mock.calls.length === 1);
+    expect(deleteAnyMessage).toHaveBeenCalledWith('COTHER', '1.2');
     expect(deleteStartingReviewMessages).not.toHaveBeenCalled();
+    expect(fetchMessage).not.toHaveBeenCalled();
+  });
+
+  test('outside the review channel a refused delete is previewed', async () => {
+    deleteAnyMessage.mockResolvedValue({ ok: false, error: 'cant_delete_message' });
+    await request(app).post('/slack/events').send(
+      wastebasketPayload({ item: { type: 'message', channel: 'COTHER', ts: '1.2' } })
+    );
+    await waitUntil(() => preview.mock.calls.length === 1);
+    expect(preview).toHaveBeenCalledWith("⚠️ *Couldn't delete the message*\n`cant_delete_message`", { tag: false });
+  });
+
+  test('outside the review channel, 🗑️ from other users is ignored', async () => {
+    await request(app).post('/slack/events').send(
+      wastebasketPayload({ user: 'UOTHER', item: { type: 'message', channel: 'COTHER', ts: '1.2' } })
+    );
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(deleteAnyMessage).not.toHaveBeenCalled();
   });
 
   test('a 🗑️ on a thread reply never sweeps the thread', async () => {

@@ -13,6 +13,7 @@ const {
   cancelReview,
   parsePrUrl,
   resolveRepoPath,
+  resolveSkillWorkdir,
   isRepoAllowed,
   reviewSkipReason,
   extractCommentUrl,
@@ -81,6 +82,21 @@ describe('resolveRepoPath', () => {
   test('returns null when REVIEW_REPO_ROOT is unset', () => {
     delete process.env.REVIEW_REPO_ROOT;
     expect(resolveRepoPath('everfit-api')).toBeNull();
+  });
+
+  test('checks comma-separated roots in order and returns the first that has the repo', () => {
+    const foundry = '/Users/me/Everfit/everfit-core-foundry/repos';
+    process.env.REVIEW_REPO_ROOT = ` ${foundry} , ${REPO_ROOT},`;
+    fs.existsSync.mockImplementation((p) => p === path.join(REPO_ROOT, 'module-queue', '.git')
+      || p === path.join(foundry, 'everfit-api', '.git')
+      || p === path.join(REPO_ROOT, 'everfit-api', '.git'));
+    expect(resolveRepoPath('everfit-api')).toBe(path.join(foundry, 'everfit-api'));
+    expect(resolveRepoPath('module-queue')).toBe(path.join(REPO_ROOT, 'module-queue'));
+    expect(resolveRepoPath('missing')).toBeNull();
+  });
+
+  test('returns null for an empty repo name', () => {
+    expect(resolveRepoPath('')).toBeNull();
   });
 });
 
@@ -756,5 +772,29 @@ describe('cancelReview', () => {
     const [resultA, resultB] = await Promise.all([promiseA, promiseB]);
     expect(resultA.cancelled).toBe(true);
     expect(resultB.ok).toBe(true);
+  });
+});
+
+describe('resolveSkillWorkdir', () => {
+  const foundry = '/Users/me/foundry';
+  const clone = `${foundry}/repos/everfit-api`;
+
+  beforeEach(() => {
+    process.env.REVIEW_REPO_ROOT = `${foundry}/repos`;
+  });
+
+  test('the foundry root when it holds the skill', () => {
+    fs.existsSync.mockReturnValue(true);
+    expect(resolveSkillWorkdir('everfit-api', 'client-report')).toBe(foundry);
+  });
+
+  test('the clone when the foundry has no such skill', () => {
+    fs.existsSync.mockImplementation(p => p === `${clone}/.git`);
+    expect(resolveSkillWorkdir('everfit-api', 'client-report')).toBe(clone);
+  });
+
+  test('null without a clone', () => {
+    fs.existsSync.mockReturnValue(false);
+    expect(resolveSkillWorkdir('everfit-api', 'client-report')).toBeNull();
   });
 });

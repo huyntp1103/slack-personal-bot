@@ -33,6 +33,12 @@ const {
 const REPO_ROOT = '/Users/me/Everfit';
 const REPO = path.join(REPO_ROOT, 'everfit-api');
 const SKILL = path.join(REPO, '.claude', 'skills', 'domain-concept', 'SKILL.md');
+// Foundry layout: <foundry>/repos/everfit-api, skill at <foundry>/.claude/skills/...
+const FOUNDRY = '/Users/me/foundry';
+const FOUNDRY_REPO = path.join(FOUNDRY, 'repos', 'everfit-api');
+const FOUNDRY_SKILL = path.join(FOUNDRY, '.claude', 'skills', 'domain-concept', 'SKILL.md');
+// The default layout has no skill above the clone, so the clone stays the workdir.
+const ABOVE_CLONE_SKILL = path.join('/Users/me', '.claude', 'skills', 'domain-concept', 'SKILL.md');
 const SESSION = '7d3c1f0e-1a2b-4c3d-8e4f-5a6b7c8d9e0f';
 
 function fakeChild() {
@@ -50,7 +56,7 @@ beforeEach(() => {
   delete process.env.REVIEW_PERMISSION_MODE;
   delete process.env.CLAUDE_BIN;
   delete process.env.REVIEW_TIMEOUT_MINUTES;
-  fs.existsSync.mockReturnValue(true);
+  fs.existsSync.mockImplementation(p => p !== ABOVE_CLONE_SKILL);
 });
 
 describe('extractAnswer', () => {
@@ -149,7 +155,7 @@ describe('squadSkipReason', () => {
     delete process.env.REVIEW_REPO_ROOT;
     expect(squadSkipReason()).toBe('no local clone for "everfit-api" (REVIEW_REPO_ROOT=unset)');
     process.env.REVIEW_REPO_ROOT = REPO_ROOT;
-    fs.existsSync.mockImplementation(p => p !== SKILL);
+    fs.existsSync.mockImplementation(p => p !== SKILL && p !== ABOVE_CLONE_SKILL);
     expect(squadSkipReason()).toBe(`domain-concept skill not found at ${SKILL}`);
   });
 });
@@ -463,5 +469,32 @@ describe('deleteSquadExport', () => {
   test('reports a missing clone', () => {
     delete process.env.REVIEW_REPO_ROOT;
     expect(deleteSquadExport(REL)).toEqual({ ok: false, error: 'no local clone for "everfit-api"' });
+  });
+});
+
+describe('foundry layout (skill above the clone)', () => {
+  beforeEach(() => {
+    process.env.REVIEW_REPO_ROOT = path.join(FOUNDRY, 'repos');
+    // Only the foundry root holds the skill; the clone has none of its own.
+    fs.existsSync.mockImplementation(p => !p.startsWith(FOUNDRY_REPO + path.sep + '.claude'));
+  });
+
+  test('can run, and spawns claude in the foundry root', async () => {
+    expect(squadSkipReason()).toBeNull();
+    expect(fs.existsSync(FOUNDRY_SKILL)).toBe(true);
+    const child = fakeChild();
+    spawn.mockReturnValue(child);
+    const promise = runSquadQuestion('q?');
+    child.stdout.emit('data', 'SQUAD_ANSWER_START\nok\nSQUAD_ANSWER_END');
+    child.emit('close', 0);
+    await promise;
+    expect(spawn).toHaveBeenCalledWith(expect.any(String), expect.any(Array), expect.objectContaining({ cwd: FOUNDRY }));
+  });
+
+  test('exports are saved and deleted under the foundry root', () => {
+    const saved = saveSquadExport('# Doc', { question: 'Q', sessionId: 'abcdef123456', now: new Date('2026-12-01T00:00:00Z') });
+    expect(saved.absPath).toBe(path.join(FOUNDRY, saved.relPath));
+    expect(deleteSquadExport(saved.relPath)).toEqual({ ok: true });
+    expect(fs.unlinkSync).toHaveBeenCalledWith(path.join(FOUNDRY, saved.relPath));
   });
 });

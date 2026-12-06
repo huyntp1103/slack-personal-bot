@@ -5,7 +5,7 @@ require('dotenv').config();
 const crypto = require('crypto');
 const express = require('express');
 const { transitionIssue, addComment, getIssue, getIssueSummary } = require('./jira');
-const { replyToThread, fetchMessage, searchMyMessages, preview, buildThreadLink, respondEphemeral, postToChannel, fetchThreadMessages, replaceOriginal, reactToMessage, deleteMessage, fetchThreadReply, deleteStartingReviewMessages, clearChannelHistory, markAgentMessagesRead, markAgentThreadsRead, deleteThread, getBotUserId, uploadFileToThread } = require('./slack');
+const { replyToThread, fetchMessage, searchMyMessages, preview, buildThreadLink, respondEphemeral, postToChannel, fetchThreadMessages, replaceOriginal, reactToMessage, deleteMessage, deleteAnyMessage, fetchThreadReply, deleteStartingReviewMessages, clearChannelHistory, markAgentMessagesRead, markAgentThreadsRead, deleteThread, getBotUserId, uploadFileToThread } = require('./slack');
 const { extractJiraKey, extractAllJiraKeys, extractSlackThread, extractPrUrls } = require('./utils');
 const { fetchPrTitle, fetchPrData, fetchPrCommits, approvePr } = require('./github');
 const { runPrReview, reviewSkipReason, cancelReview } = require('./review');
@@ -13,6 +13,7 @@ const { runPrFollowUp, followUpSkipReason } = require('./prFollowUp');
 const { runClientReport, cancelClientReport, extractSessionId, extractNotePaths, deleteClientReportNote, sessionLine } = require('./clientReport');
 const { runSquadQuestion, runSquadExport, squadSkipReason, saveSquadExport, extractExportPaths, deleteSquadExport } = require('./squad');
 const { runTechBlogScan, runReadTechBlog, previousUtcDay, startTechBlogScheduler } = require('./techBlog');
+const { startEvery, clearNotificationsEveryMinutes } = require('./scheduler');
 
 const ALLOWED_BASE_BRANCHES = ['develop', 'releasing_staging', 'main', 'master'];
 const NOTIFY_BASE_BRANCHES = ['develop', 'releasing_staging'];
@@ -613,7 +614,7 @@ function clearNotificationChannelsEnabled() {
  */
 async function runClearNotificationsCommand(responseUrl) {
   const ephemeral = message => postToResponseUrl(responseUrl, { response_type: 'ephemeral', text: message });
-  const ids = (process.env.CLEAR_NOTIFICATIONS_FROM || '').split(',').map(id => id.trim()).filter(Boolean);
+  const ids = clearNotificationIds();
   if (ids.length === 0) {
     await ephemeral('❌ `/clear-notification` is not configured — set `CLEAR_NOTIFICATIONS_FROM` to Slack user/bot/agent IDs (comma-separated).');
     return;
@@ -621,22 +622,61 @@ async function runClearNotificationsCommand(responseUrl) {
 
   // Threads first: they're quick and they are what the Activity badge mostly counts, so that result
   // is posted right away; the channels/DMs part (when switched on) follows in a second ephemeral.
-  const threads = await markAgentThreadsRead(ids);
-  const threadLine = threads.error && !threads.checked
-    ? `Threads: could not read them (${threads.error})`
-    : `Threads: marked ${threads.marked} of ${threads.checked} with unread replies${threads.skipped ? ` (${threads.skipped} not from the listed ids)` : ''}${threads.failed ? ` — ${threads.failed} failed (${threads.error})` : ''}`;
+  const threadLine = formatThreadsLine(await markAgentThreadsRead(ids));
   if (!clearNotificationChannelsEnabled()) {
     await ephemeral(`${threadLine}.`);
     return;
   }
   await ephemeral(`${threadLine}.\n⏳ Now checking channels and DMs…`);
 
-  const { checked, marked, skipped, failed, rateLimited } = await markAgentMessagesRead(ids);
+  await ephemeral(formatChannelsLine(await markAgentMessagesRead(ids)));
+}
+
+function clearNotificationIds() {
+  return (process.env.CLEAR_NOTIFICATIONS_FROM || '').split(',').map(id => id.trim()).filter(Boolean);
+}
+
+/** The thread part of a `/clear-notification` result, without the trailing period. */
+function formatThreadsLine(threads) {
+  return threads.error && !threads.checked
+    ? `Threads: could not read them (${threads.error})`
+    : `Threads: marked ${threads.marked} of ${threads.checked} with unread replies${threads.skipped ? ` (${threads.skipped} not from the listed ids)` : ''}${threads.failed ? ` — ${threads.failed} failed (${threads.error})` : ''}`;
+}
+
+/** The channels/DMs part of a `/clear-notification` result. */
+function formatChannelsLine({ checked, marked, skipped, failed, rateLimited }) {
   const parts = [`✅ Marked ${marked} conversation${marked === 1 ? '' : 's'} as read (${checked} with unread messages checked)`];
   if (skipped) parts.push(`${skipped} left unread because none of their unread messages is from the listed ids`);
   if (failed) parts.push(`${failed} failed — check the server log and the user token scopes`);
   if (rateLimited) parts.push(`stopped early: Slack rate limit — run it again in ${rateLimited}s`);
-  await ephemeral(`${parts.join(' — ')}.`);
+  return `${parts.join(' — ')}.`;
+}
+
+// True while the scheduled runs keep failing to read threads, so the failure is previewed once per streak.
+let scheduledClearNotificationsFailing = false;
+
+/**
+ * The scheduled `/clear-notification` (every CLEAR_NOTIFICATIONS_EVERY_MINUTES, default 60): same
+ * work as the command — threads, plus channels/DMs when CLEAR_NOTIFICATIONS_CHANNELS is on — but
+ * there is no response_url, so the result goes to the server log only. When the threads can't be
+ * read at all (e.g. the browser session behind SLACK_WEB_TOKEN expired) one preview is posted, and
+ * no more until a run succeeds again.
+ */
+async function runScheduledClearNotifications() {
+  const ids = clearNotificationIds();
+  if (ids.length === 0) return;
+
+  const threads = await markAgentThreadsRead(ids);
+  console.log(`[clear-notification] scheduled: ${formatThreadsLine(threads)}.`);
+  const unreadable = Boolean(threads.error && !threads.checked);
+  if (unreadable && !scheduledClearNotificationsFailing) {
+    await preview(`⚠️ *Scheduled /clear-notification can't read threads* — ${threads.error}. It keeps retrying every run; this is the only notice until it works again.`);
+  }
+  scheduledClearNotificationsFailing = unreadable;
+
+  if (clearNotificationChannelsEnabled()) {
+    console.log(`[clear-notification] scheduled: ${formatChannelsLine(await markAgentMessagesRead(ids))}`);
+  }
 }
 
 async function postToResponseUrl(url, payload) {
@@ -1524,6 +1564,7 @@ async function handleSquadStopClick(payload) {
 }
 
 /**
+ * 🗑️ in any other channel → deletes just the reacted message.
  * 🗑️ on a message in #backend-review-code → sweeps that message's thread and
  * deletes every "Starting code review for PR #<n>..." message still sitting in
  * it, for any PR. A manual escape hatch: `runReviewForPr`'s own cleanup only
@@ -1534,7 +1575,17 @@ async function handleSquadStopClick(payload) {
 async function handleDeleteStartingReviewsReaction(event) {
   if (event.user !== process.env.MY_SLACK_USER_ID) return;
   if (event.item.type !== 'message') return;
-  if (!isReviewChannel(event.item.channel)) return;
+
+  // Outside the review channel(s) 🗑️ just deletes the reacted message itself.
+  if (!isReviewChannel(event.item.channel)) {
+    const result = await deleteAnyMessage(event.item.channel, event.item.ts);
+    if (result.ok) {
+      console.log(`[Slack] 🗑️ — deleted message ${event.item.ts} in ${event.item.channel}`);
+    } else {
+      await preview(`⚠️ *Couldn't delete the message*\n\`${result.error}\``, { tag: false });
+    }
+    return;
+  }
 
   const channel = event.item.channel;
   const threadTs = event.item.ts;
@@ -2171,6 +2222,15 @@ if (require.main === module) {
   app.listen(PORT, () => console.log(`Bot running on port ${PORT}`));
   // Daily tech blog digest at 02:30 UTC (09:30 UTC+7); a no-op without the channel.
   if (techBlogChannel()) startTechBlogScheduler(() => runTechBlogDigest());
+  // Hourly /clear-notification (CLEAR_NOTIFICATIONS_EVERY_MINUTES); needs CLEAR_NOTIFICATIONS_FROM.
+  const clearEvery = clearNotificationsEveryMinutes();
+  if (clearEvery && clearNotificationIds().length) {
+    startEvery(clearEvery * 60 * 1000, runScheduledClearNotifications, 'clear-notification');
+    console.log(`[clear-notification] scheduled every ${clearEvery} min`);
+  }
 }
 
 module.exports = app;
+// Exposed for tests.
+module.exports.runScheduledClearNotifications = runScheduledClearNotifications;
+module.exports.resetScheduledClearNotificationsState = () => { scheduledClearNotificationsFailing = false; };

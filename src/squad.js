@@ -4,7 +4,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('crypto');
-const { resolveRepoPath } = require('./review');
+const { resolveSkillWorkdir } = require('./review');
 
 // Repo whose `domain-concept` skill (.claude/skills/domain-concept/SKILL.md) answers
 // the squad's business-logic questions. Cloned under REVIEW_REPO_ROOT.
@@ -128,18 +128,27 @@ function withThreadContext(question, context) {
 }
 
 /**
+ * Where the skill runs and exports are kept: the everfit-core-foundry root when
+ * it holds the `domain-concept` skill, else the everfit-api clone. Null when
+ * there is no clone.
+ */
+function squadWorkdir() {
+  return resolveSkillWorkdir(SQUAD_REPO, 'domain-concept');
+}
+
+/**
  * Why the squad flow can't run, or null when it can. Checked before spawning so a
  * missing clone/skill is reported instead of failing mid-run.
  *
  * @returns {string|null}
  */
 function squadSkipReason() {
-  const repoPath = resolveRepoPath(SQUAD_REPO);
-  if (!repoPath) {
+  const workdir = squadWorkdir();
+  if (!workdir) {
     return `no local clone for "${SQUAD_REPO}" (REVIEW_REPO_ROOT=${process.env.REVIEW_REPO_ROOT || 'unset'})`;
   }
-  if (!fs.existsSync(path.join(repoPath, SKILL_PATH))) {
-    return `domain-concept skill not found at ${path.join(repoPath, SKILL_PATH)}`;
+  if (!fs.existsSync(path.join(workdir, SKILL_PATH))) {
+    return `domain-concept skill not found at ${path.join(workdir, SKILL_PATH)}`;
   }
   return null;
 }
@@ -154,7 +163,7 @@ function spawnClaude({ prompt, sessionArgs, model, okMarker, label }) {
   const skipReason = squadSkipReason();
   if (skipReason) return Promise.resolve({ ok: false, error: skipReason });
 
-  const repoPath = resolveRepoPath(SQUAD_REPO);
+  const repoPath = squadWorkdir();
   const bin = process.env.CLAUDE_BIN || 'claude';
   const args = [
     '-p', prompt,
@@ -286,7 +295,7 @@ function slugify(text) {
  * @returns {{ok: boolean, relPath?: string, absPath?: string, bytes?: number, error?: string}}
  */
 function saveSquadExport(markdown, { question, sessionId, now = new Date() }) {
-  const repoPath = resolveRepoPath(SQUAD_REPO);
+  const repoPath = squadWorkdir();
   if (!repoPath) return { ok: false, error: `no local clone for "${SQUAD_REPO}"` };
 
   const day = now.toISOString().slice(0, 10);
@@ -332,7 +341,7 @@ function extractExportPaths(messages) {
  * @returns {{ok: boolean, missing?: boolean, error?: string}}
  */
 function deleteSquadExport(relPath) {
-  const repoPath = resolveRepoPath(SQUAD_REPO);
+  const repoPath = squadWorkdir();
   if (!repoPath) return { ok: false, error: `no local clone for "${SQUAD_REPO}"` };
 
   const exportDir = path.resolve(repoPath, ...EXPORT_DIR_PARTS);
