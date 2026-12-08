@@ -1,0 +1,81 @@
+tests/squad.test.js
+  s_2a01cb6fbe8883::t_18e9acdcc991bb 36-41,59,158,474-486,488-498
+  s_2a01cb6fbe8883::t_2910bb7b215986 487
+  s_2a01cb6fbe8883::t_9f94c57d58a9bc 499-500
+src/review.js
+  s_2a01cb6fbe8883::t_ca4d59d112c7e8 202-205,211-217
+  s_fe318e7d85085a::t_84b9c1e8179a0c 218-220
+  s_2a01cb6fbe8883::t_f39a804f7877b9 221-235,470
+src/slack.js
+  s_2a01cb6fbe8883::t_7eee9452224ea3 578
+  s_2a01cb6fbe8883::t_4076a5a489f5e2 579-602,796
+CLAUDE.md
+  s_2a01cb6fbe8883::t_30d9f27e6a7980 27,75,184
+  s_2a01cb6fbe8883::t_c3c68c940f6de4 56,179
+  s_2a01cb6fbe8883::t_6e8e0a944ec1a3 70,139
+  s_2a01cb6fbe8883::t_46b5ee6cd9f9d5 210
+tests/techBlog.test.js
+  s_2a01cb6fbe8883::t_18e9acdcc991bb 468-479
+src/squad.js
+  s_2a01cb6fbe8883::t_287cf47eebf6cd 130
+  s_2a01cb6fbe8883::t_18e9acdcc991bb 7
+  s_2a01cb6fbe8883::t_f667620d3d4434 131-138,146-147,150-151,166,298,344
+src/scheduler.js
+  s_2a01cb6fbe8883::t_7677f7cdbc7e30 1-41
+tests/review.test.js
+  s_2a01cb6fbe8883::t_b348b4cc4d0090 86-100
+  s_2a01cb6fbe8883::t_18e9acdcc991bb 16,777-798
+  s_d22d17f684293d::t_a5e0c22c2e3f53 799-800
+.env.example
+  s_2a01cb6fbe8883::t_6080c5c4e28748 39-40
+  s_2a01cb6fbe8883::t_30d9f27e6a7980 82-83
+tests/scheduler.test.js
+  s_2a01cb6fbe8883::t_ff5086578e460c 1-74
+tests/index.test.js
+  s_2a01cb6fbe8883::t_4076a5a489f5e2 21,69,2178-2179,2183-2184,2186-2203
+  s_2a01cb6fbe8883::t_ff5086578e460c 879-942
+src/clientReport.js
+  s_2a01cb6fbe8883::t_5eec54f7601572 14-24,26,28-29,100-101,130-131,133-135,200-202,229
+  s_2a01cb6fbe8883::t_f39a804f7877b9 7,25,27
+src/techBlog.js
+  s_2a01cb6fbe8883::t_f667620d3d4434 6,330-331,370
+src/index.js
+  s_2a01cb6fbe8883::t_4076a5a489f5e2 8,1567,1578-1588
+  s_2a01cb6fbe8883::t_b291288303afb7 16,617,625,632-647,652-679,2225-2230,2234-2236
+tests/clientReport.test.js
+  s_2a01cb6fbe8883::t_847abc9f7a1f86 106
+  s_2a01cb6fbe8883::t_6e3ee480ab2972 28-34,52-53,111-151
+  s_2a01cb6fbe8883::t_491879003c533e 152-154
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "170c420b517cd84ca61b548ed92f58e5e7195600",
+  "prompts": {},
+  "sessions": {
+    "s_2a01cb6fbe8883": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7772f74f-6bb8-4844-8750-55b17fb12113",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": null
+    },
+    "s_d22d17f684293d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "963fe64f-9d93-46a3-8b37-5b0238dfe036",
+        "model": "claude-sonnet-5"
+      },
+      "human_author": null
+    },
+    "s_fe318e7d85085a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8df87dfd-b259-4c40-a848-2f9a70cd38ca",
+        "model": "claude-sonnet-5"
+      },
+      "human_author": null
+    }
+  }
+}
